@@ -674,10 +674,14 @@ Generate one file per class: the `ai_crawler` list goes to
 `waf_verified_bot ai_crawler <file>` (the generated header names the class).
 
 ```sh
-# cron: refresh, then reload only if both lists were written
+# cron: refresh both lists; reload only if both runs succeeded AND a list
+# actually changed (an unchanged prefix set leaves the file untouched)
 T=modules/ngx_http_heavybag/tools/regen-verified-crawler.py
-python3 $T --source crawler    --output /etc/nginx/lists/verified-crawler.list &&
-python3 $T --source ai_crawler --output /etc/nginx/lists/verified-ai-crawler.list &&
+C=/etc/nginx/lists/verified-crawler.list A=/etc/nginx/lists/verified-ai-crawler.list
+before=$(stat -c %Y "$C" "$A" 2>/dev/null)
+python3 $T --source crawler    --output "$C" &&
+python3 $T --source ai_crawler --output "$A" &&
+[ "$(stat -c %Y "$C" "$A")" != "$before" ] &&
 nginx -s reload
 ```
 
@@ -694,7 +698,11 @@ the sources, their `creationTime` and the generation time. It is **fail-closed**
 a malformed document or prefix, a too-broad prefix, a refused host, an empty
 result, or fewer than `--min` prefixes
 (default 50) aborts with exit 1 and leaves the existing list untouched; a good
-result is written to a temp file and renamed into place atomically. Do not commit
+result is written to a temp file and renamed into place atomically. If the
+prefix set is unchanged (header-only differences such as the generation time or
+a source's `creationTime` don't count), the existing file is left untouched
+(same bytes and mtime, exit 0), so a wrapper can reload nginx only when the file
+changed (md5 or mtime). Do not commit
 a generated list into `lists/` — `lists/verified-crawler.list` is the test
 fixture.
 

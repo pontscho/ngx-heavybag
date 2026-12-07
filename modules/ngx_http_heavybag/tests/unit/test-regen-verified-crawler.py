@@ -229,6 +229,123 @@ class RegenVerifiedCrawlerTest(ToolCase):
         self.assertEqual(r.returncode, 2)
 
 
+class UnchangedOutputTest(ToolCase):
+    """An unchanged prefix set leaves --output untouched (bytes AND mtime), so
+    a cron wrapper can reload nginx only when the file really changed."""
+
+    OLD = 1000000000            # a fixed past mtime: any rewrite would bump it
+
+    def read_bytes(self):
+        with open(self.out, "rb") as f:
+            return f.read()
+
+    def age(self):
+        os.utime(self.out, (self.OLD, self.OLD))
+
+    def mtime(self):
+        return os.stat(self.out).st_mtime
+
+    def no_temp_files(self):
+        self.assertEqual(sorted(n for n in os.listdir(self.dir)
+                                if n.startswith(".regen-verified-crawler.")), [])
+
+    def test_identical_second_run_leaves_file_untouched(self):
+        p = self.put("g.json", doc([{"ipv4Prefix": "192.0.2.0/24"},
+                                    {"ipv6Prefix": "2001:db8::/32"}]))
+        r = self.run_tool("--input", p, "--output", self.out, "--min", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("wrote 2 prefixes", r.stderr)
+        self.age()
+        before = self.read_bytes()
+
+        r = self.run_tool("--input", p, "--output", self.out, "--min", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("regen-verified-crawler: unchanged (2 prefixes), %s left as is"
+                      % self.out, r.stderr)
+        self.assertNotIn("wrote", r.stderr)
+        self.assertEqual(self.read_bytes(), before)
+        self.assertEqual(self.mtime(), self.OLD)
+        self.no_temp_files()
+
+    def test_changed_prefix_set_rewrites(self):
+        p = self.put("g.json", doc([{"ipv4Prefix": "192.0.2.0/24"}]))
+        r = self.run_tool("--input", p, "--output", self.out, "--min", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.age()
+
+        p = self.put("g.json", doc([{"ipv4Prefix": "192.0.2.0/24"},
+                                    {"ipv4Prefix": "198.51.100.0/24"}]))
+        r = self.run_tool("--input", p, "--output", self.out, "--min", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("wrote 2 prefixes", r.stderr)
+        self.assertNotIn("unchanged", r.stderr)
+        self.assertEqual(self.cidrs(), ["192.0.2.0/24", "198.51.100.0/24"])
+        self.assertNotEqual(self.mtime(), self.OLD)
+
+        # a removed prefix is a change too
+        self.age()
+        p = self.put("g.json", doc([{"ipv4Prefix": "198.51.100.0/24"}]))
+        r = self.run_tool("--input", p, "--output", self.out, "--min", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.cidrs(), ["198.51.100.0/24"])
+        self.assertNotEqual(self.mtime(), self.OLD)
+
+    def test_same_prefixes_different_header_left_alone(self):
+        old = ("# hand-made or older header, different source list\n"
+               "# source: something-else (creationTime 2020-01-01, 9 prefixes)\n"
+               "\n"
+               "192.0.2.0/24\n"
+               "  2001:db8::/32  \n")
+        with open(self.out, "w", encoding="ascii") as f:
+            f.write(old)
+        self.age()
+        p = self.put("g.json", doc([{"ipv6Prefix": "2001:db8::/32"},
+                                    {"ipv4Prefix": "192.0.2.0/24"}],
+                                   ctime="2026-12-07T00:00:00.000000"))
+        r = self.run_tool("--input", p, "--output", self.out, "--min", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("unchanged (2 prefixes)", r.stderr)
+        with open(self.out, encoding="ascii") as f:
+            self.assertEqual(f.read(), old)
+        self.assertEqual(self.mtime(), self.OLD)
+
+    def test_unreadable_existing_file_is_rewritten(self):
+        # non-ASCII content -> cannot compare -> write as usual
+        with open(self.out, "wb") as f:
+            f.write(b"# \xff\xfe\n192.0.2.0/24\n")
+        p = self.put("g.json", doc([{"ipv4Prefix": "192.0.2.0/24"}]))
+        r = self.run_tool("--input", p, "--output", self.out, "--min", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("wrote 1 prefixes", r.stderr)
+        self.assertIn(b"# generated-at: ", self.read_bytes())
+
+    def test_refused_run_leaves_differing_file_untouched(self):
+        old = "# old\n\n203.0.113.0/24\n"
+        with open(self.out, "w", encoding="ascii") as f:
+            f.write(old)
+        self.age()
+        p = self.put("g.json", doc([{"ipv4Prefix": "192.0.2.0/24"}]))
+        r = self.run_tool("--input", p, "--output", self.out)      # --min 50
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("< --min 50", r.stderr)
+        self.assertNotIn("unchanged", r.stderr)
+        with open(self.out, encoding="ascii") as f:
+            self.assertEqual(f.read(), old)
+        self.assertEqual(self.mtime(), self.OLD)
+        self.no_temp_files()
+
+        # ... and an invalid download, even one whose valid part matches
+        p = self.put("g.json", doc([{"ipv4Prefix": "203.0.113.0/24"},
+                                    {"ipv4Prefix": "0.0.0.0/0"}]))
+        r = self.run_tool("--input", p, "--output", self.out, "--min", "1")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("broader than /16", r.stderr)
+        self.assertNotIn("unchanged", r.stderr)
+        with open(self.out, encoding="ascii") as f:
+            self.assertEqual(f.read(), old)
+        self.assertEqual(self.mtime(), self.OLD)
+
+
 class PinnedRedirectTest(unittest.TestCase):
     """The redirect handler and URL check, driven in-process (no network)."""
 

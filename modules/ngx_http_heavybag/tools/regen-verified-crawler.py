@@ -50,6 +50,15 @@ hijacked download can never shrink the live list to near-nothing. The output is
 written to a temp file in the destination directory, fsync'd and renamed over
 --output atomically, so nginx never reads a half-written list.
 
+Unchanged output is not rewritten: after all the checks above pass, if
+--output already exists and its non-comment, non-blank lines (stripped) are
+exactly the new sorted prefix list, the file is left as is (same bytes, same
+mtime) and the run exits 0 with "unchanged (N prefixes)" on stderr. Header-only
+differences -- generated-at, a source's creationTime, the source list -- count
+as unchanged. An existing file that cannot be read (missing, unreadable,
+non-ASCII) is simply rewritten. So a cron wrapper can `nginx -s reload` only
+when the file changed (md5 or mtime).
+
 Do NOT commit a generated real list into lists/: lists/verified-crawler.list is
 the test fixture (documentation ranges). Write the real one next to your nginx
 config and `nginx -s reload` after a successful run.
@@ -76,8 +85,9 @@ Usage:
     regen-verified-crawler.py --input googlebot.json --input bingbot.json \\
         --output out.list --min 10
 
-Exit status: 0 = list written (or --list-sources printed); 1 = refused / error
-(output left untouched); 2 = usage error (incl. an unknown --source name).
+Exit status: 0 = list written, or prefix set unchanged and --output left as
+is (or --list-sources printed); 1 = refused / error (output left untouched);
+2 = usage error (incl. an unknown --source name).
 """
 import argparse
 import datetime
@@ -287,6 +297,17 @@ def render(nets, sources, generated_at, cls="crawler"):
     return "\n".join(out) + "\n"
 
 
+def existing_prefixes(path):
+    """The stripped non-comment, non-blank lines of an existing --output, or
+    None if it cannot be read (missing, unreadable, non-ASCII) -- the caller
+    then simply writes as usual."""
+    try:
+        with open(path, encoding="ascii") as f:
+            return [s for s in (l.strip() for l in f) if s and not s.startswith("#")]
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def write_atomic(path, text):
     d = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(prefix=".regen-verified-crawler.", dir=d)
@@ -428,6 +449,15 @@ def main(argv=None):
         if len(nets) < a.min:
             raise RegenError("only %d unique prefixes (< --min %d); refusing to "
                              "write" % (len(nets), a.min))
+
+        # all fail-closed checks are above: only a valid, big-enough result
+        # gets this far. An identical prefix list (header-only differences
+        # such as generated-at / creationTime / source list ignored) leaves
+        # the file untouched, so a wrapper can reload only on a real change.
+        if existing_prefixes(a.output) == [str(n) for n in nets]:
+            sys.stderr.write("regen-verified-crawler: unchanged (%d prefixes), "
+                             "%s left as is\n" % (len(nets), a.output))
+            return 0
 
         now = datetime.datetime.now(datetime.timezone.utc)
         text = render(nets, sources, now.strftime("%Y-%m-%dT%H:%M:%SZ"), cls)
