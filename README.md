@@ -658,24 +658,37 @@ http {
 [`modules/ngx_http_heavybag/tools/regen-verified-crawler.py`](modules/ngx_http_heavybag/tools/regen-verified-crawler.py)
 (python3, stdlib only) converts the operators' published range JSON into the
 plain CIDR file `waf_verified_bot` loads. Defaults to Google's
-`https://developers.google.com/static/crawling/ipranges/common-crawlers.json`;
-`--bing` adds `https://www.bing.com/toolbox/bingbot.json`; `--url` replaces the
-defaults (a host other than those two also needs `--allow-host`); `--input FILE`
-(repeatable) reads pre-downloaded files with no network access.
+`https://developers.google.com/static/crawling/ipranges/common-crawlers.json`.
+`--source NAME` (repeatable) selects named presets instead — `--list-sources`
+prints each preset's name, class and URL. Two groups cover a whole class:
+`crawler` (`google`, `google-special`, `bing`, `applebot`, `duckduckbot`,
+`seznam`) and `ai_crawler` (`openai-gptbot`, `openai-searchbot`,
+`openai-chatgpt-user`, `openai-adsbot`, `anthropic`, `perplexity-bot`,
+`perplexity-user`, `duckassistbot`, `commoncrawl`, `mistral-user`,
+`mistral-index`); an unknown name is a usage error. `--bing` is kept as an alias
+that adds `bing` (to the Google default). `--url` fetches an explicit URL
+instead of the default and may be combined with `--source` (a host other than
+`developers.google.com` / `www.bing.com` also needs `--allow-host`);
+`--input FILE` (repeatable) reads pre-downloaded files with no network access.
+Generate one file per class: the `ai_crawler` list goes to
+`waf_verified_bot ai_crawler <file>` (the generated header names the class).
 
 ```sh
-# cron: refresh, then reload only if the list was written
-python3 modules/ngx_http_heavybag/tools/regen-verified-crawler.py --bing \
-    --output /etc/nginx/lists/verified-crawler.list && nginx -s reload
+# cron: refresh, then reload only if both lists were written
+T=modules/ngx_http_heavybag/tools/regen-verified-crawler.py
+python3 $T --source crawler    --output /etc/nginx/lists/verified-crawler.list &&
+python3 $T --source ai_crawler --output /etc/nginx/lists/verified-ai-crawler.list &&
+nginx -s reload
 ```
 
 Every prefix is validated (`ipaddress`, strict, family must match its key) and
 may be no broader than `--max-v4-prefix` (default `/16`) / `--max-v6-prefix`
 (default `/32`) — a hijacked or broken source can never smuggle in `0.0.0.0/0`,
-`::/0` or a `/1`. Fetches are pinned to the default source hosts
-(`developers.google.com`, `www.bing.com`): a `--url` on any other host, and any
-redirect to another host or to plain HTTP, is refused unless that host is named
-with `--allow-host HOST`. The
+`::/0` or a `/1`. Every fetch is pinned per source: a preset only to its own
+host (selecting one preset never opens another's host), a `--url` to
+`developers.google.com` / `www.bing.com`; any other host, and any redirect to
+another host or to plain HTTP, is refused unless that host is named with
+`--allow-host HOST`. The
 set is de-duplicated and sorted IPv4 then IPv6, and the file gets a header with
 the sources, their `creationTime` and the generation time. It is **fail-closed**:
 a malformed document or prefix, a too-broad prefix, a refused host, an empty

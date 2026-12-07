@@ -3,16 +3,20 @@
 Offline unit test for tools/regen-verified-crawler.py (python3 stdlib only).
 
 Drives the generator as a subprocess with --input fixture JSON written to a
-temp dir -- never touches the network. Run from run-unit-tests.sh (heavybag_unit)
+temp dir, and drives --source / --url selection in-process with fetch()
+replaced by a recorder -- never touches the network. Run from run-unit-tests.sh (heavybag_unit)
 or by hand:  python3 -I tests/unit/test-regen-verified-crawler.py -v
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -282,6 +286,222 @@ class UsageTest(ToolCase):
         p = self.put("g.json", doc([{"ipv4Prefix": "192.0.2.0/24"}]))
         r = self.run_tool("--input", p)
         self.assertEqual(r.returncode, 2)
+
+    # --- named source presets: CLI surface (subprocess, no network) ---------
+    def test_list_sources_needs_no_output(self):
+        r = self.run_tool("--list-sources")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name, (cls, url) in EXPECTED_PRESETS.items():
+            with self.subTest(preset=name):
+                line = [l for l in r.stdout.splitlines() if l.split()[:1] == [name]]
+                self.assertEqual(len(line), 1, r.stdout)
+                self.assertIn(cls, line[0].split())
+                self.assertIn(url, line[0].split())
+        # deliberately excluded sources are never offered
+        self.assertNotIn("user-triggered-fetchers", r.stdout)
+        self.assertNotIn("amazon", r.stdout.lower())
+
+    def test_unknown_source_is_usage_error_listing_names(self):
+        r = self.run_tool("--source", "nosuchbot", "--output", self.out)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("nosuchbot", r.stderr)
+        for name in ("google", "openai-gptbot", "crawler", "ai_crawler"):
+            self.assertIn(name, r.stderr)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_input_with_source_is_usage_error(self):
+        p = self.put("g.json", doc([{"ipv4Prefix": "192.0.2.0/24"}]))
+        r = self.run_tool("--input", p, "--source", "google", "--output", self.out)
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(os.path.exists(self.out))
+
+
+# name -> (class, url): the reviewed preset table, pinned so a silent URL edit
+# (or a sneaked-in extra source) fails the suite.
+EXPECTED_PRESETS = {
+    "google":              ("crawler",    "https://developers.google.com/static/crawling/ipranges/common-crawlers.json"),
+    "google-special":      ("crawler",    "https://developers.google.com/static/crawling/ipranges/special-crawlers.json"),
+    "bing":                ("crawler",    "https://www.bing.com/toolbox/bingbot.json"),
+    "applebot":            ("crawler",    "https://search.developer.apple.com/applebot.json"),
+    "duckduckbot":         ("crawler",    "https://duckduckgo.com/duckduckbot.json"),
+    "seznam":              ("crawler",    "https://search.seznam.cz/ipranges/seznambot.json"),
+    "openai-gptbot":       ("ai_crawler", "https://openai.com/gptbot.json"),
+    "openai-searchbot":    ("ai_crawler", "https://openai.com/searchbot.json"),
+    "openai-chatgpt-user": ("ai_crawler", "https://openai.com/chatgpt-user.json"),
+    "openai-adsbot":       ("ai_crawler", "https://openai.com/adsbot.json"),
+    "anthropic":           ("ai_crawler", "https://claude.com/crawling/bots.json"),
+    "perplexity-bot":      ("ai_crawler", "https://www.perplexity.ai/perplexitybot.json"),
+    "perplexity-user":     ("ai_crawler", "https://www.perplexity.ai/perplexity-user.json"),
+    "duckassistbot":       ("ai_crawler", "https://duckduckgo.com/duckassistbot.json"),
+    "commoncrawl":         ("ai_crawler", "https://index.commoncrawl.org/ccbot.json"),
+    "mistral-user":        ("ai_crawler", "https://mistral.ai/mistralai-user-ips.json"),
+    "mistral-index":       ("ai_crawler", "https://mistral.ai/mistralai-index-ips.json"),
+}
+
+
+class PresetTest(unittest.TestCase):
+    """--source / --bing / --url selection and per-source host pinning, driven
+    in-process with fetch() replaced by a recorder (no network)."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("regen_vc_presets", TOOL)
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = os.path.join(self.tmp.name, "out.list")
+        self.calls = []          # [(url, frozenset(allowed_hosts))]
+        self.payload = {}        # url -> document (default: one unique /24)
+        self.real_fetch = self.mod.fetch
+
+        def fake_fetch(url, timeout, allowed_hosts):
+            self.calls.append((url, frozenset(allowed_hosts)))
+            n = len(self.calls)
+            d = self.payload.get(url, doc([{"ipv4Prefix": "10.%d.%d.0/24"
+                                            % (n // 256, n % 256)}]))
+            return json.dumps(d).encode()
+
+        self.mod.fetch = fake_fetch
+
+    def tearDown(self):
+        self.mod.fetch = self.real_fetch
+        self.tmp.cleanup()
+
+    def main(self, *args):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = self.mod.main(list(args) + ["--output", self.out, "--min", "1"])
+        return rc, err.getvalue()
+
+    def urls(self):
+        return [u for u, _ in self.calls]
+
+    def url(self, name):
+        return EXPECTED_PRESETS[name][1]
+
+    def host(self, name):
+        return urllib.parse.urlsplit(self.url(name)).hostname
+
+    # --- table ---------------------------------------------------------------
+    def test_preset_table_is_exactly_the_reviewed_one(self):
+        got = {n: (p.cls, p.url) for n, p in self.mod.PRESETS.items()}
+        self.assertEqual(got, EXPECTED_PRESETS)
+        for n, p in self.mod.PRESETS.items():
+            with self.subTest(preset=n):
+                self.assertTrue(p.url.startswith("https://"))
+                self.assertEqual(p.host, urllib.parse.urlsplit(p.url).hostname)
+
+    def test_groups_are_the_classes(self):
+        for g in ("crawler", "ai_crawler"):
+            with self.subTest(group=g):
+                self.assertEqual(
+                    list(self.mod.GROUPS[g]),
+                    [n for n, (c, _) in EXPECTED_PRESETS.items() if c == g])
+        self.assertEqual(set(self.mod.GROUPS), {"crawler", "ai_crawler"})
+
+    # --- selection -------------------------------------------------------------
+    def test_default_is_google_only(self):
+        rc, err = self.main()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.urls(), [self.url("google")])
+
+    def test_bing_alias_keeps_google_default(self):
+        rc, err = self.main("--bing")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.urls(), [self.url("google"), self.url("bing")])
+
+    def test_source_replaces_default(self):
+        rc, err = self.main("--source", "applebot")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.urls(), [self.url("applebot")])
+
+    def test_source_repeatable_and_deduplicated(self):
+        rc, err = self.main("--source", "seznam", "--source", "crawler",
+                            "--source", "seznam", "--bing")
+        self.assertEqual(rc, 0, err)
+        want = [self.url("seznam")] + [self.url(n) for n in self.mod.GROUPS["crawler"]
+                                       if n != "seznam"]
+        self.assertEqual(self.urls(), want)
+
+    def test_group_crawler(self):
+        rc, err = self.main("--source", "crawler")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.urls(), [v[1] for v in EXPECTED_PRESETS.values()
+                                       if v[0] == "crawler"])
+
+    def test_group_ai_crawler_and_header_class(self):
+        rc, err = self.main("--source", "ai_crawler")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.urls(), [v[1] for v in EXPECTED_PRESETS.values()
+                                       if v[0] == "ai_crawler"])
+        with open(self.out, encoding="ascii") as f:
+            head = f.read()
+        self.assertIn("waf_verified_bot ai_crawler", head)
+        self.assertNotIn("waf_verified_bot crawler", head)
+
+    def test_url_and_source_combine(self):
+        u = "https://developers.google.com/static/other.json"
+        rc, err = self.main("--url", u, "--source", "duckduckbot")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(self.urls()), sorted([u, self.url("duckduckbot")]))
+
+    # --- per-source host pinning ---------------------------------------------
+    def test_preset_allows_only_its_own_host(self):
+        rc, err = self.main("--source", "openai-gptbot")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.calls, [(self.url("openai-gptbot"),
+                                       frozenset({"openai.com"}))])
+
+    def test_selecting_x_does_not_allow_y(self):
+        rc, err = self.main("--source", "google", "--source", "anthropic")
+        self.assertEqual(rc, 0, err)
+        pins = dict(self.calls)
+        self.assertEqual(pins[self.url("google")], frozenset({self.host("google")}))
+        self.assertEqual(pins[self.url("anthropic")], frozenset({self.host("anthropic")}))
+
+    def test_url_keeps_legacy_pin_without_preset_hosts(self):
+        u = "https://www.bing.com/other.json"
+        rc, err = self.main("--url", u, "--source", "mistral-user")
+        self.assertEqual(rc, 0, err)
+        pins = dict(self.calls)
+        self.assertEqual(pins[u], frozenset(self.mod.DEFAULT_HOSTS))
+        self.assertNotIn("mistral.ai", pins[u])
+        self.assertNotIn("www.bing.com", pins[self.url("mistral-user")])
+
+    def test_url_on_preset_host_still_needs_allow_host(self):
+        # selecting a preset does not open its host to arbitrary --url paths
+        # that are pinned only to the legacy defaults
+        rc, err = self.main("--url", "https://openai.com/other.json",
+                            "--source", "openai-gptbot")
+        self.assertEqual(rc, 1)
+        self.assertIn("refusing host 'openai.com'", err)
+        self.assertEqual(self.calls, [])          # refused before any fetch
+
+    def test_allow_host_extends_every_source(self):
+        rc, err = self.main("--source", "bing", "--allow-host", "Mirror.Example.")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.calls, [(self.url("bing"),
+                                       frozenset({"www.bing.com", "mirror.example"}))])
+
+    def test_preset_refusal_leaves_output_untouched(self):
+        with open(self.out, "w", encoding="ascii") as f:
+            f.write("SENTINEL\n")
+        self.payload[self.url("commoncrawl")] = doc([{"ipv4Prefix": "0.0.0.0/0"}])
+        rc, err = self.main("--source", "ai_crawler")
+        self.assertEqual(rc, 1)
+        self.assertIn("broader than /16", err)
+        with open(self.out, encoding="ascii") as f:
+            self.assertEqual(f.read(), "SENTINEL\n")
+
+    def test_real_fetch_pins_redirect_to_preset_host(self):
+        # the real fetch() builds its redirect handler from the per-source pin
+        h = self.mod.PinnedRedirectHandler(frozenset({self.host("openai-gptbot")}))
+        req = urllib.request.Request(self.url("openai-gptbot"))
+        with self.assertRaises(self.mod.RegenError):
+            h.redirect_request(req, None, 302, "Found", {},
+                               "https://www.bing.com/toolbox/bingbot.json")
 
 
 if __name__ == "__main__":

@@ -8,25 +8,41 @@ The WAF never parses JSON and never does DNS at request time; this script is
 the offline step (cron) that turns a crawler operator's published IP-range
 JSON into that plain list. python3 stdlib only.
 
-Data sources (published by the crawler operators; same JSON schema):
-  Google (default):
-    https://developers.google.com/static/crawling/ipranges/common-crawlers.json
-    (the old .../search/apis/ipranges/googlebot.json URLs now 301-redirect to
-    this file, so it is the only Google default)
-  Bing (--bing):
-    https://www.bing.com/toolbox/bingbot.json
+Data sources (published by the crawler operators; same JSON schema), selected
+by name with --source (repeatable; `--list-sources` prints the table):
+
+  crawler class  (group `crawler`    -> waf_verified_bot crawler <file>)
+    google               developers.google.com .../ipranges/common-crawlers.json
+                         (DEFAULT when no --source / --url is given; the old
+                         .../search/apis/ipranges/googlebot.json 301s here)
+    google-special       developers.google.com .../ipranges/special-crawlers.json
+                         (AdsBot-Google, Mediapartners-Google, ...)
+    bing                 www.bing.com/toolbox/bingbot.json   (also: --bing)
+    applebot             search.developer.apple.com/applebot.json
+    duckduckbot          duckduckgo.com/duckduckbot.json
+    seznam               search.seznam.cz/ipranges/seznambot.json
+  ai_crawler class (group `ai_crawler` -> waf_verified_bot ai_crawler <file>)
+    openai-gptbot, openai-searchbot, openai-chatgpt-user, openai-adsbot,
+    anthropic, perplexity-bot, perplexity-user, duckassistbot, commoncrawl,
+    mistral-user, mistral-index
 
   Schema: {"creationTime": "...",
            "prefixes": [{"ipv4Prefix": "a.b.c.d/n"} | {"ipv6Prefix": "x::/n"}, ...]}
+
+Keep the two classes in separate files (one run per group): a list loaded as
+`crawler` verifies a search-engine UA, one loaded as `ai_crawler` an AI-crawler
+UA; the generated header names the class the selected presets belong to.
 
 Validation is fail-closed: every prefix must parse with `ipaddress` (strict --
 no host bits set) and match its key's family, and may not be broader than
 --max-v4-prefix (default /16) / --max-v6-prefix (default /32) -- a crawler
 range is never 0.0.0.0/0, ::/0 or a /1, and such an entry would verify the
-whole Internet. Fetches are pinned to the default source hosts
-(developers.google.com, www.bing.com): a --url on another host, or a redirect
-to another host or to non-HTTPS, is refused unless that host is named with
---allow-host. Any malformed document, entry or prefix, or any host / breadth
+whole Internet. Every fetch is pinned per source: a preset may only be fetched
+from -- and redirected to -- its own host (selecting preset X never allows
+preset Y's host); a --url is pinned to the legacy default hosts
+(developers.google.com, www.bing.com). Any other host, and any redirect to
+another host or to non-HTTPS, is refused unless that host is named with
+--allow-host (which extends every source's pin). Any malformed document, entry or prefix, or any host / breadth
 violation aborts the run WITHOUT touching --output. The merged set is deduplicated
 and sorted (IPv4 first, then IPv6, by address then prefix length). A result
 that is empty or smaller than --min (default 50) is refused, so a truncated or
@@ -39,20 +55,29 @@ the test fixture (documentation ranges). Write the real one next to your nginx
 config and `nginx -s reload` after a successful run.
 
 Usage:
+    # what can be selected
+    regen-verified-crawler.py --list-sources
     # Google only (network)
     regen-verified-crawler.py --output /etc/nginx/lists/verified-crawler.list
-    # Google + Bing in one class list
+    # Google + Bing in one class list (--bing == --source bing, plus the
+    # Google default)
     regen-verified-crawler.py --bing --output /etc/nginx/lists/verified-crawler.list
+    # every search-engine crawler / every AI crawler, one file per class
+    regen-verified-crawler.py --source crawler \\
+        --output /etc/nginx/lists/verified-crawler.list
+    regen-verified-crawler.py --source ai_crawler \\
+        --output /etc/nginx/lists/verified-ai-crawler.list
     # explicit URL(s) instead of the defaults (a non-default host must be
-    # allowed explicitly)
+    # allowed explicitly); --url and --source may be combined
     regen-verified-crawler.py --url https://example.net/ranges.json \\
         --allow-host example.net --output out.list
-    # offline: pre-downloaded JSON file(s), no network at all
+    # offline: pre-downloaded JSON file(s), no network at all (cannot be
+    # combined with --source / --url / --bing / --allow-host)
     regen-verified-crawler.py --input googlebot.json --input bingbot.json \\
         --output out.list --min 10
 
-Exit status: 0 = list written; 1 = refused / error (output left untouched);
-2 = usage error.
+Exit status: 0 = list written (or --list-sources printed); 1 = refused / error
+(output left untouched); 2 = usage error (incl. an unknown --source name).
 """
 import argparse
 import datetime
@@ -61,11 +86,65 @@ import json
 import os
 import sys
 import tempfile
+import collections
 import urllib.parse
 import urllib.request
 
-GOOGLE_URL = "https://developers.google.com/static/crawling/ipranges/common-crawlers.json"
-BING_URL = "https://www.bing.com/toolbox/bingbot.json"
+
+class Preset(collections.namedtuple("Preset", "name cls url")):
+    """One named source: its waf_verified_bot class and its HTTPS URL. The
+    fetch is pinned to the URL's own host (`host`)."""
+    __slots__ = ()
+
+    @property
+    def host(self):
+        return urllib.parse.urlsplit(self.url).hostname
+
+
+# Reviewed sources only (each publishes the {"prefixes": [...]} schema above at
+# a stable URL on the operator's own domain, and the bot's UA is verifiable
+# against it). Deliberately NOT presets:
+#   - Google user-triggered-fetchers.json (+ -google.json): the ranges' rDNS is
+#     *.gae.googleusercontent.com, i.e. Google App Engine -- any App Engine
+#     tenant can deploy there and fetch with any UA, so "in range" does not
+#     mean "is Google".
+#   - Amazon (Amazonbot): ranges are embedded in an HTML page as bare IPs, no
+#     machine-readable prefix file.
+#   - Meta (meta-externalagent / FacebookBot), Bytespider, xAI: publish no
+#     range file at all.
+PRESETS = collections.OrderedDict((p.name, p) for p in (
+    # -- crawler class (search engines) --
+    Preset("google", "crawler",
+           "https://developers.google.com/static/crawling/ipranges/common-crawlers.json"),
+    Preset("google-special", "crawler",
+           "https://developers.google.com/static/crawling/ipranges/special-crawlers.json"),
+    Preset("bing", "crawler", "https://www.bing.com/toolbox/bingbot.json"),
+    Preset("applebot", "crawler", "https://search.developer.apple.com/applebot.json"),
+    Preset("duckduckbot", "crawler", "https://duckduckgo.com/duckduckbot.json"),
+    Preset("seznam", "crawler", "https://search.seznam.cz/ipranges/seznambot.json"),
+    # -- ai_crawler class (LLM / AI agents) --
+    Preset("openai-gptbot", "ai_crawler", "https://openai.com/gptbot.json"),
+    Preset("openai-searchbot", "ai_crawler", "https://openai.com/searchbot.json"),
+    Preset("openai-chatgpt-user", "ai_crawler", "https://openai.com/chatgpt-user.json"),
+    Preset("openai-adsbot", "ai_crawler", "https://openai.com/adsbot.json"),
+    Preset("anthropic", "ai_crawler", "https://claude.com/crawling/bots.json"),
+    Preset("perplexity-bot", "ai_crawler", "https://www.perplexity.ai/perplexitybot.json"),
+    Preset("perplexity-user", "ai_crawler", "https://www.perplexity.ai/perplexity-user.json"),
+    Preset("duckassistbot", "ai_crawler", "https://duckduckgo.com/duckassistbot.json"),
+    Preset("commoncrawl", "ai_crawler", "https://index.commoncrawl.org/ccbot.json"),
+    Preset("mistral-user", "ai_crawler", "https://mistral.ai/mistralai-user-ips.json"),
+    Preset("mistral-index", "ai_crawler", "https://mistral.ai/mistralai-index-ips.json"),
+))
+
+# --source group name -> preset names (a group is exactly one class)
+GROUPS = collections.OrderedDict(
+    (cls, tuple(n for n, p in PRESETS.items() if p.cls == cls))
+    for cls in ("crawler", "ai_crawler"))
+
+DEFAULT_SOURCE = "google"
+GOOGLE_URL = PRESETS["google"].url
+BING_URL = PRESETS["bing"].url
+# legacy pin for --url (the two original default hosts)
 DEFAULT_HOSTS = ("developers.google.com", "www.bing.com")
 
 MAX_BYTES = 8 * 1024 * 1024          # a published range file is ~20 KB
@@ -188,12 +267,12 @@ def sort_key(net):
     return (net.version, int(net.network_address), net.prefixlen)
 
 
-def render(nets, sources, generated_at):
+def render(nets, sources, generated_at, cls="crawler"):
     out = [
         "# ngx_http_heavybag_module - verified-crawler CIDR list (GENERATED -- do not hand-edit)",
         "#",
         "# Built by tools/regen-verified-crawler.py; load with",
-        "#     waf_verified_bot crawler <this file>;",
+        "#     waf_verified_bot %s <this file>;" % cls,
         "# Re-run the generator and `nginx -s reload` to refresh.",
         "#",
         "# generated-at: %s" % generated_at,
@@ -230,16 +309,25 @@ def build_args(argv):
     p = argparse.ArgumentParser(
         description="Convert published crawler IP-range JSON into a heavybag "
                     "waf_verified_bot CIDR list.")
-    p.add_argument("--output", "-o", required=True,
-                   help="destination list (replaced atomically)")
+    names = list(PRESETS) + list(GROUPS)
+    p.add_argument("--output", "-o",
+                   help="destination list (replaced atomically; required "
+                        "unless --list-sources)")
     p.add_argument("--input", "-i", action="append", default=[], metavar="FILE",
                    help="read a pre-downloaded JSON file instead of fetching "
                         "(repeatable; disables all network access)")
+    p.add_argument("--source", "-s", action="append", default=[], metavar="NAME",
+                   choices=names,
+                   help="fetch a named preset or group instead of the Google "
+                        "default (repeatable; one of: %s)" % ", ".join(names))
+    p.add_argument("--list-sources", action="store_true",
+                   help="print the preset table (name, class, URL) and exit")
     p.add_argument("--url", action="append", default=[], metavar="URL",
                    help="fetch this HTTPS JSON URL instead of the Google "
-                        "default (repeatable)")
+                        "default (repeatable; may be combined with --source)")
     p.add_argument("--bing", action="store_true",
-                   help="also fetch Bing's bingbot.json")
+                   help="also fetch Bing's bingbot.json (alias for adding "
+                        "--source bing)")
     p.add_argument("--min", type=int, default=50, metavar="N",
                    help="refuse to write fewer than N unique prefixes (default 50)")
     p.add_argument("--timeout", type=float, default=30.0, metavar="SEC",
@@ -250,11 +338,17 @@ def build_args(argv):
                    help="refuse IPv6 prefixes broader than /N (default 32)")
     p.add_argument("--allow-host", action="append", default=[], metavar="HOST",
                    help="also allow fetching from / being redirected to HOST "
-                        "(repeatable; default: %s only)" % ", ".join(DEFAULT_HOSTS))
+                        "(repeatable; extends every source's pin -- a preset "
+                        "is pinned to its own host, a --url to %s)"
+                        % ", ".join(DEFAULT_HOSTS))
     a = p.parse_args(argv)
-    if a.input and (a.url or a.bing or a.allow_host):
+    if a.list_sources:
+        return a
+    if not a.output:
+        p.error("the following arguments are required: --output/-o")
+    if a.input and (a.url or a.bing or a.source or a.allow_host):
         p.error("--input is offline-only; it cannot be combined with "
-                "--url / --bing / --allow-host")
+                "--url / --source / --bing / --allow-host")
     if a.min < 1:
         p.error("--min must be >= 1")
     if not 0 <= a.max_v4_prefix <= 32:
@@ -264,27 +358,66 @@ def build_args(argv):
     return a
 
 
+def list_sources(out):
+    w = max(len(n) for n in PRESETS)
+    for n, p in PRESETS.items():
+        out.write("%-*s  %-10s  %s\n" % (w, n, p.cls, p.url))
+    for g, members in GROUPS.items():
+        out.write("%-*s  %-10s  group: %s\n" % (w, g, "(group)", " ".join(members)))
+
+
+def select_presets(a):
+    """--source names (groups expanded) + --bing, de-duplicated in first-seen
+    order. No --source / --url / --bing at all -> the Google default."""
+    names = []
+    for s in a.source:
+        names.extend(GROUPS.get(s, (s,)))
+    if a.bing:
+        if not a.source and not a.url:
+            names.append(DEFAULT_SOURCE)     # legacy: --bing == Google + Bing
+        names.append("bing")
+    if not names and not a.url:
+        names.append(DEFAULT_SOURCE)
+    seen = set()
+    return [PRESETS[n] for n in names if not (n in seen or seen.add(n))]
+
+
 def main(argv=None):
     a = build_args(sys.argv[1:] if argv is None else argv)
 
-    allowed = frozenset(DEFAULT_HOSTS) | frozenset(h.lower().rstrip(".") for h in a.allow_host)
+    if a.list_sources:
+        list_sources(sys.stdout)
+        return 0
+
+    extra = frozenset(h.lower().rstrip(".") for h in a.allow_host)
+    cls = "crawler"
 
     if a.input:
-        jobs = [(path, lambda path=path: read_input(path)) for path in a.input]
+        jobs = [(path, None, lambda path=path: read_input(path)) for path in a.input]
     else:
-        urls = list(a.url) if a.url else [GOOGLE_URL]
-        if a.bing:
-            urls.append(BING_URL)
-        jobs = [(u, lambda u=u: fetch(u, a.timeout, allowed)) for u in urls]
+        # per-source pin: a preset only ever talks to its own host, a --url
+        # to the legacy default hosts; --allow-host extends every pin
+        targets = [(u, frozenset(DEFAULT_HOSTS) | extra) for u in a.url]
+        presets = select_presets(a)
+        targets += [(p.url, frozenset({p.host}) | extra) for p in presets]
+        classes = {p.cls for p in presets} | ({"crawler"} if a.url else set())
+        if len(classes) > 1:
+            sys.stderr.write("regen-verified-crawler: warning: mixing crawler "
+                             "and ai_crawler sources in one list; generate one "
+                             "file per class\n")
+        elif classes:
+            cls = classes.pop()
+        jobs = [(u, pin, lambda u=u, pin=pin: fetch(u, a.timeout, pin))
+                for u, pin in targets]
 
     try:
-        # refuse a disallowed --url before any network traffic at all
-        if not a.input:
-            for u in urls:
-                check_url(u, allowed)
+        # refuse a disallowed source before any network traffic at all
+        for u, pin, _ in jobs:
+            if pin is not None:
+                check_url(u, pin)
         seen = set()
         sources = []
-        for label, load in jobs:
+        for label, _, load in jobs:
             ctime, nets = parse(load(), label, a.max_v4_prefix, a.max_v6_prefix)
             sources.append((label, ctime, len(nets)))
             seen.update(nets)
@@ -297,7 +430,7 @@ def main(argv=None):
                              "write" % (len(nets), a.min))
 
         now = datetime.datetime.now(datetime.timezone.utc)
-        text = render(nets, sources, now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        text = render(nets, sources, now.strftime("%Y-%m-%dT%H:%M:%SZ"), cls)
         write_atomic(a.output, text)
     except RegenError as e:
         sys.stderr.write("regen-verified-crawler: %s\n" % e)
