@@ -139,7 +139,7 @@ Three suites added to `tests/unit/test_heavybag_ua_parse.c`:
 | V15 | `ua_edge/single_byte_ua_all_unknown` | 1-byte UA `"M"` | all UNKNOWN (shorter than every needle, shortest is `wv`=2) |
 | V16 | `ua_edge/multi_kb_no_delimiter` | 8 KB of `'a'`, no token | UNKNOWN; every needle scan runs to `i==last` across 8 KB, no over-read |
 | V17 | `ua_edge/webview_wv_no_version` | `; wv) ... Chrome/` | CHROME via the dedicated `wv` branch, which yields **vlen 0** (no version slice) |
-| V18 | `ua_edge/applewebkit_without_safari_empty_version` | AppleWebKit, no `Safari/` | SAFARI with empty version (HEAVYBAG_VER on absent token → len 0), vendor apple |
+| V18 | `ua_edge/applewebkit_without_safari_empty_version` | AppleWebKit, no `Safari/`, macOS | SAFARI with empty version (HEAVYBAG_VER on absent token → len 0), vendor apple |
 | V19 | `ua_edge/crios_over_safari` | iOS Chrome (`CriOS/`) | CHROME/google before the trailing `Safari/` (ordering precedence), version `120.0.6099.119` |
 | V20 | `ua_edge/harmonyos_browser_vendor_precedence` | HarmonyOS + bare Chrome | os HARMONYOS but vendor GOOGLE — browser-switch precedes the os→huawei fallback |
 | V21 | `ua_edge/embedded_nul_then_token_found` | `"ab\0Chrome/120..."` explicit len | CHROME + version found end-to-end past the NUL (no NUL-truncation smuggling) |

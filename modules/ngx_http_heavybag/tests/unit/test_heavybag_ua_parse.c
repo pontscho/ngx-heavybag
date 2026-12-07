@@ -783,6 +783,109 @@ CTEST(ua_edge, applewebkit_without_safari_empty_version)
     ASSERT_EQUAL(HEAVYBAG_VENDOR_APPLE, r.v);
 }
 
+/* ===================================================================== *
+ *  Bare AppleWebKit/ (no Safari/) is OS-gated                           *
+ *                                                                       *
+ *  Genuine Safari always sends Safari/ (and Version/). The only legit    *
+ *  UAs that carry AppleWebKit/ WITHOUT Safari/ are Apple WKWebView       *
+ *  in-app browsers (iOS/iPadOS/macOS/watchOS) and Android webviews.      *
+ *  Pre-fix the bare arm returned SAFARI on ANY os, so a truncated        *
+ *  scanner UA ("... (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")   *
+ *  was labelled safari-on-Windows. Now: Apple os -> safari, android ->   *
+ *  androidbrowser, anything else falls through the remaining arms to     *
+ *  unknown. The Safari/-carrying path is unchanged.                      *
+ * ===================================================================== */
+
+/* The real-world scanner UA: truncated right after AppleWebKit/. */
+CTEST(ua_webkit, windows_truncated_bare_webkit_is_unknown)
+{
+    pr_t  r = P("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+    ASSERT_EQUAL(HEAVYBAG_BROWSER_UNKNOWN, r.b);
+    ASSERT_EQUAL((size_t) 0, r.vl);
+    ASSERT_EQUAL(HEAVYBAG_OS_WINDOWS, r.o);
+    ASSERT_EQUAL(HEAVYBAG_CAT_PC, r.c);
+    ASSERT_EQUAL(HEAVYBAG_VENDOR_UNKNOWN, r.v);
+    ASSERT_EQUAL(HEAVYBAG_TLSFAM_UNKNOWN, ngx_http_heavybag_ua_expected_tls_family(r.b));
+}
+
+CTEST(ua_webkit, linux_x11_bare_webkit_is_unknown)
+{
+    pr_t  r = P("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko)");
+    ASSERT_EQUAL(HEAVYBAG_BROWSER_UNKNOWN, r.b);
+    ASSERT_EQUAL(HEAVYBAG_OS_LINUX, r.o);
+    ASSERT_EQUAL(HEAVYBAG_VENDOR_UNKNOWN, r.v);
+}
+
+/* iOS WKWebView in-app browser: no Safari/, no Version/ -> still safari/apple. */
+CTEST(ua_webkit, iphone_wkwebview_without_safari_is_safari)
+{
+    pr_t  r = P("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148");
+    ASSERT_EQUAL(HEAVYBAG_BROWSER_SAFARI, r.b);
+    ASSERT_EQUAL((size_t) 0, r.vl);
+    ASSERT_EQUAL(HEAVYBAG_OS_IPHONE, r.o);
+    ASSERT_EQUAL(HEAVYBAG_VENDOR_APPLE, r.v);
+}
+
+/* The remaining Apple OS arms of the gate (iPad, iPod, watchOS). */
+CTEST(ua_webkit, other_apple_os_bare_webkit_is_safari)
+{
+    pr_t  r;
+
+    r = P("Mozilla/5.0 (iPad; CPU OS 14_0; Mac OS X) AppleWebKit/605.1.15 "
+          "(KHTML, like Gecko) Mobile/15E148");
+    ASSERT_EQUAL(HEAVYBAG_OS_IPAD, r.o);
+    ASSERT_EQUAL(HEAVYBAG_BROWSER_SAFARI, r.b);
+
+    r = P("Mozilla/5.0 (iPod; CPU OS 12_0; Mac OS X) AppleWebKit/605.1.15 "
+          "(KHTML, like Gecko) Mobile/15E148");
+    ASSERT_EQUAL(HEAVYBAG_OS_IPOD, r.o);
+    ASSERT_EQUAL(HEAVYBAG_BROWSER_SAFARI, r.b);
+
+    r = P("Mozilla/5.0 (Apple Watch; CPU WatchOS 8_7 like Mac OS X) "
+          "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/16R591");
+    ASSERT_EQUAL(HEAVYBAG_OS_WATCHOS, r.o);
+    ASSERT_EQUAL(HEAVYBAG_BROWSER_SAFARI, r.b);
+}
+
+/* Android webview with neither Chrome nor Safari/ -> androidbrowser/google. */
+CTEST(ua_webkit, android_bare_webkit_is_androidbrowser)
+{
+    pr_t  r = P("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+                "(KHTML, like Gecko)");
+    ASSERT_EQUAL(HEAVYBAG_BROWSER_ANDROIDBROWSER, r.b);
+    ASSERT_EQUAL(HEAVYBAG_OS_ANDROID, r.o);
+    ASSERT_EQUAL(HEAVYBAG_VENDOR_GOOGLE, r.v);
+}
+
+/* Falling through does NOT short-circuit the later arms: a non-Apple bare
+ * AppleWebKit UA carrying a tool token is still identified by that token. */
+CTEST(ua_webkit, non_apple_bare_webkit_falls_through_to_later_arms)
+{
+    pr_t  r = P("Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 curl/8.5.0");
+    ASSERT_EQUAL(HEAVYBAG_BROWSER_CURL, r.b);
+    ASSERT_TRUE(veq(r, "8.5.0"));
+}
+
+/* Safari/-carrying UAs are unchanged on a non-Apple os: AppleWebKit + Safari/
+ * (no Chrome/) on Windows stays safari with the Safari/ version, and the
+ * normal Windows Chrome UA stays chrome. */
+CTEST(ua_webkit, safari_token_path_unchanged_on_windows)
+{
+    pr_t  r = P("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/605.1.15 "
+                "(KHTML, like Gecko) Version/5.1.7 Safari/534.57.2");
+    ASSERT_EQUAL(HEAVYBAG_BROWSER_SAFARI, r.b);
+    ASSERT_TRUE(veq(r, "534.57.2"));
+    ASSERT_EQUAL(HEAVYBAG_OS_WINDOWS, r.o);
+
+    r = P("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+    ASSERT_EQUAL(HEAVYBAG_BROWSER_CHROME, r.b);
+    ASSERT_TRUE(veq(r, "120.0.0.0"));
+}
+
+
 /* CriOS/ (Chrome on iOS) is matched BEFORE the trailing Safari/ token, so an
  * iOS Chrome resolves to chrome/google, not safari/apple (ordering precedence). */
 CTEST(ua_edge, crios_over_safari)

@@ -357,7 +357,20 @@ heavybag_ua_try_browser(const u_char *ua, size_t n, ngx_http_heavybag_ua_os_e os
         HEAVYBAG_VER(ua, n, "Outlook-iOS/", vs, vl);
         return (os == HEAVYBAG_OS_ANDROID) ? HEAVYBAG_BROWSER_ANDROIDBROWSER : HEAVYBAG_BROWSER_SAFARI;
     }
-    if (HEAVYBAG_HAS(ua, n, "AppleWebKit/")) {
+    /*
+     * Bare AppleWebKit/ is OS-gated. Genuine Safari always sends Safari/; the
+     * only legit UAs with AppleWebKit/ but NO Safari/ are Apple WKWebView
+     * in-app browsers and Android webviews. Any other os (e.g. the truncated
+     * scanner UA "... (Windows NT 10.0; Win64; x64) AppleWebKit/537.36") falls
+     * through the remaining arms -- normally to unknown -- instead of being
+     * labelled safari. A Safari/-carrying UA keeps the old verdict on any os.
+     */
+    if (HEAVYBAG_HAS(ua, n, "AppleWebKit/")
+        && (HEAVYBAG_HAS(ua, n, "Safari/")
+            || os == HEAVYBAG_OS_IPHONE || os == HEAVYBAG_OS_IPAD
+            || os == HEAVYBAG_OS_IPOD || os == HEAVYBAG_OS_MACOS
+            || os == HEAVYBAG_OS_WATCHOS || os == HEAVYBAG_OS_ANDROID))
+    {
         HEAVYBAG_VER(ua, n, "Safari/", vs, vl);
         return (os == HEAVYBAG_OS_ANDROID) ? HEAVYBAG_BROWSER_ANDROIDBROWSER : HEAVYBAG_BROWSER_SAFARI;
     }
