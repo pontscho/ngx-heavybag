@@ -454,7 +454,53 @@ EXPECTED_PRESETS = {
     "mistral-user":        ("ai_crawler", "https://mistral.ai/mistralai-user-ips.json"),
     "mistral-index":       ("ai_crawler", "https://mistral.ai/mistralai-index-ips.json"),
     "google-agent":        ("ai_crawler", "https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json"),
+    "claude-agent":        ("ai_crawler", "https://claude.com/.well-known/sail"),
 }
+
+# The real Anthropic SAIL file (https://claude.com/.well-known/sail), verbatim:
+# public egress addresses of the Claude-Agent service.
+SAIL_SAMPLE = """\
+schema        = "draft-kelley-webbotauth-sail-00"
+modified      = 2026-11-14T02:20:00Z
+expires_after = 3600  # seconds
+
+[[prefix_sets]]
+name          = "agentic-browser-use"
+# `exclusive=true` means that all traffic from these ranges will be documented in this file.
+exclusive     = true
+ipv4_prefixes = [
+  "136.71.21.147",
+  "34.31.25.14",
+  "34.67.187.248",
+  "34.71.122.171",
+  "34.70.177.231",
+  "34.66.255.143",
+  "34.68.65.207",
+  "34.171.207.92",
+  "34.60.73.195",
+  "153.61.208.16",
+]
+ipv6_prefixes = []
+
+[[services]]
+name        = "Claude-Agent"
+# `exhaustive=true` means that all egress traffic from this service will originate from the prefixes listed in this section.
+exhaustive  = true
+prefix_sets = ["agentic-browser-use"]
+"""
+
+SAIL_SAMPLE_NETS = sorted(
+    "136.71.21.147 34.31.25.14 34.67.187.248 34.71.122.171 34.70.177.231 "
+    "34.66.255.143 34.68.65.207 34.171.207.92 34.60.73.195 153.61.208.16".split(),
+    key=lambda a: tuple(int(o) for o in a.split(".")))
+
+
+def sail_doc(v4=(), v6=(), schema="draft-kelley-webbotauth-sail-00"):
+    """A minimal SAIL document with one prefix set (documentation ranges)."""
+    q = lambda xs: ", ".join('"%s"' % x for x in xs)
+    return ('schema = "%s"\nmodified = 2026-12-01T00:00:00Z\n\n'
+            '[[prefix_sets]]\nname = "s"\nipv4_prefixes = [%s]\n'
+            'ipv6_prefixes = [%s]\n' % (schema, q(v4), q(v6)))
 
 
 class PresetTest(unittest.TestCase):
@@ -477,9 +523,13 @@ class PresetTest(unittest.TestCase):
         def fake_fetch(url, timeout, allowed_hosts):
             self.calls.append((url, frozenset(allowed_hosts)))
             n = len(self.calls)
-            d = self.payload.get(url, doc([{"ipv4Prefix": "10.%d.%d.0/24"
-                                            % (n // 256, n % 256)}]))
-            return json.dumps(d).encode()
+            net = "10.%d.%d.0/24" % (n // 256, n % 256)
+            if url == EXPECTED_PRESETS["claude-agent"][1]:
+                d = self.payload.get(url, sail_doc([net]))
+            else:
+                d = self.payload.get(url, doc([{"ipv4Prefix": net}]))
+            # a str payload is a raw (non-JSON) document, served as is
+            return d.encode() if isinstance(d, str) else json.dumps(d).encode()
 
         self.mod.fetch = fake_fetch
 
@@ -654,6 +704,147 @@ class PresetTest(unittest.TestCase):
                 self.assertEqual(rc, 1, err)
                 with open(self.out, encoding="ascii") as f:
                     self.assertEqual(f.read(), "SENTINEL\n")
+
+    # --- claude-agent (Anthropic SAIL file, claude.com/.well-known/sail) -------
+    def outlines(self):
+        with open(self.out, encoding="ascii") as f:
+            return [l.strip() for l in f if l.strip() and not l.startswith("#")]
+
+    def sentinel(self):
+        with open(self.out, "w", encoding="ascii") as f:
+            f.write("SENTINEL\n")
+
+    def assert_sentinel(self):
+        with open(self.out, encoding="ascii") as f:
+            self.assertEqual(f.read(), "SENTINEL\n")
+
+    def test_claude_agent_is_ai_crawler_pinned_to_claude_host(self):
+        p = self.mod.PRESETS["claude-agent"]
+        self.assertEqual(p.cls, "ai_crawler")
+        self.assertEqual(p.fmt, "sail")
+        # every other preset stays on the JSON parser
+        self.assertEqual({n for n, q in self.mod.PRESETS.items() if q.fmt != "json"},
+                         {"claude-agent"})
+        # ai_crawler group: right after google-agent
+        g = list(self.mod.GROUPS["ai_crawler"])
+        self.assertEqual(g[g.index("google-agent") + 1], "claude-agent")
+        self.assertNotIn("claude-agent", self.mod.GROUPS["crawler"])
+        self.payload[self.url("claude-agent")] = SAIL_SAMPLE
+        rc, err = self.main("--source", "claude-agent")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.calls, [(self.url("claude-agent"),
+                                       frozenset({"claude.com"}))])
+        self.assertEqual(self.outlines(), [a + "/32" for a in SAIL_SAMPLE_NETS])
+        with open(self.out, encoding="ascii") as f:
+            head = f.read()
+        self.assertIn("waf_verified_bot ai_crawler", head)
+        self.assertIn("(creationTime 2026-11-14T02:20:00Z, 10 prefixes)", head)
+
+    def test_sail_real_fixture_parses_to_ten_host_prefixes(self):
+        ctime, nets = self.mod.parse(SAIL_SAMPLE.encode(), "sail", 16, 32, "sail")
+        self.assertEqual(ctime, "2026-11-14T02:20:00Z")
+        self.assertEqual(len(nets), 10)
+        self.assertTrue(all(n.version == 4 and n.prefixlen == 32 for n in nets))
+        self.assertEqual(sorted(str(n.network_address) for n in nets),
+                         sorted(SAIL_SAMPLE_NETS))
+
+    def test_sail_toml_subset_values(self):
+        t = self.mod.parse_sail_toml(SAIL_SAMPLE, "sail")
+        self.assertEqual(t["schema"], "draft-kelley-webbotauth-sail-00")
+        self.assertEqual(t["modified"], "2026-11-14T02:20:00Z")    # kept as string
+        self.assertEqual(t["expires_after"], 3600)
+        self.assertEqual(len(t["prefix_sets"]), 1)
+        self.assertIs(t["prefix_sets"][0]["exclusive"], True)
+        self.assertEqual(t["prefix_sets"][0]["ipv6_prefixes"], [])
+        self.assertEqual(t["services"], [{"name": "Claude-Agent", "exhaustive": True,
+                                          "prefix_sets": ["agentic-browser-use"]}])
+
+    def test_sail_hash_inside_string_is_not_a_comment(self):
+        t = self.mod.parse_sail_toml(
+            'schema = "draft-kelley-webbotauth-sail-00"  # trailing\n'
+            '[[prefix_sets]]\n'
+            'name = "a#b # not a comment"   # but this is\n'
+            "ipv4_prefixes = [ # opening comment\n"
+            '  "192.0.2.1", # one\n'
+            '  "it\'s#fine",\n'
+            "]  # closing comment\n", "t")
+        self.assertEqual(t["prefix_sets"][0]["name"], "a#b # not a comment")
+        self.assertEqual(t["prefix_sets"][0]["ipv4_prefixes"],
+                         ["192.0.2.1", "it's#fine"])
+
+    def test_sail_all_prefix_sets_taken_and_normalised(self):
+        text = sail_doc(["192.0.2.1", "198.51.100.0/24"], ["2001:db8::1"]) + (
+            '\n[[prefix_sets]]\nname = "unreferenced"\n'
+            'ipv4_prefixes = ["203.0.113.7"]\nipv6_prefixes = ["2001:db8:1::/48"]\n'
+            '\n[[services]]\nname = "Claude-Agent"\nprefix_sets = ["s"]\n')
+        _, nets = self.mod.parse(text.encode(), "sail", 16, 32, "sail")
+        self.assertEqual(sorted(map(str, nets)),
+                         sorted(["192.0.2.1/32", "198.51.100.0/24", "203.0.113.7/32",
+                                 "2001:db8::1/128", "2001:db8:1::/48"]))
+
+    def test_sail_parser_rejections(self):
+        base = 'schema = "draft-kelley-webbotauth-sail-00"\n'
+        ok_set = '[[prefix_sets]]\nname = "s"\nipv4_prefixes = ["192.0.2.1"]\n'
+        cases = (
+            ("inline table", base + 'x = { a = "b" }\n' + ok_set, "inline table"),
+            ("literal string", "schema = 'draft-kelley-webbotauth-sail-00'\n" + ok_set,
+             "literal"),
+            ("literal in array", base + ok_set + "ipv6_prefixes = ['2001:db8::1']\n",
+             "literal"),
+            ("unknown table", base + "[meta]\nx = 1\n" + ok_set, "table header"),
+            ("unknown array table", base + "[[other]]\nx = 1\n" + ok_set, "table header"),
+            ("unterminated array", base + '[[prefix_sets]]\nipv4_prefixes = [\n'
+                                          '  "192.0.2.1",\n', "unterminated array"),
+            ("duplicate key", base + ok_set + 'name = "again"\n', "duplicate key"),
+            ("duplicate top key", base + base + ok_set, "duplicate key"),
+            ("escape", base + '[[prefix_sets]]\nname = "a\\"b"\n'
+                              'ipv4_prefixes = ["192.0.2.1"]\n', "escape"),
+            ("unterminated string", base + '[[prefix_sets]]\nname = "abc\n', "unterminated string"),
+            ("float", base + "x = 1.5\n" + ok_set, "unsupported value"),
+            ("dotted key", base + "a.b = 1\n" + ok_set, "key"),
+            ("non-string array element", base + '[[prefix_sets]]\nipv4_prefixes = [1]\n',
+             "basic"),
+            ("nested array", base + '[[prefix_sets]]\nipv4_prefixes = [["192.0.2.1"]]\n',
+             "basic"),
+            ("missing comma", base + '[[prefix_sets]]\nipv4_prefixes = ["192.0.2.1" "192.0.2.2"]\n',
+             "array"),
+            ("prefixes not an array", base + '[[prefix_sets]]\nipv4_prefixes = "192.0.2.1"\n',
+             "not an array"),
+            ("bad schema", sail_doc(["192.0.2.1"], schema="draft-other-00"), "schema"),
+            ("missing schema", ok_set, "schema"),
+            ("bad IP", sail_doc(["300.1.2.3"]), "invalid prefix"),
+            ("garbage IP", sail_doc(["claude.com"]), "invalid prefix"),
+            ("host bits", sail_doc(["192.0.2.1/24"]), "invalid prefix"),
+            ("family mismatch", sail_doc(["2001:db8::1"]), "is not IPv4"),
+            ("too broad", sail_doc(["10.0.0.0/8"]), "broader than /16"),
+        )
+        for name, text, needle in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(self.mod.RegenError) as cm:
+                    self.mod.parse(text.encode(), "sail", 16, 32, "sail")
+                self.assertIn(needle, str(cm.exception))
+
+    def test_claude_agent_bad_document_fails_closed(self):
+        self.sentinel()
+        for bad in ('schema = "draft-kelley-webbotauth-sail-00"\nx = {a = 1}\n',
+                    sail_doc(["192.0.2.1"], schema="nope"),
+                    sail_doc(["192.0.2.1", "300.1.2.3"]),
+                    '{"prefixes": [{"ipv4Prefix": "192.0.2.0/24"}]}'):   # JSON, not SAIL
+            with self.subTest(doc=bad):
+                self.payload[self.url("claude-agent")] = bad
+                rc, err = self.main("--source", "claude-agent")
+                self.assertEqual(rc, 1, err)
+                self.assert_sentinel()
+
+    def test_claude_agent_zero_prefixes_refused(self):
+        self.sentinel()
+        for empty in (sail_doc(), 'schema = "draft-kelley-webbotauth-sail-00"\n'):
+            with self.subTest(doc=empty):
+                self.payload[self.url("claude-agent")] = empty
+                rc, err = self.main("--source", "claude-agent")
+                self.assertEqual(rc, 1, err)
+                self.assertIn("no prefixes", err)
+                self.assert_sentinel()
 
     def test_real_fetch_pins_redirect_to_preset_host(self):
         # the real fetch() builds its redirect handler from the per-source pin

@@ -27,9 +27,19 @@ by name with --source (repeatable; `--list-sources` prints the table):
     mistral-user, mistral-index,
     google-agent         developers.google.com .../ipranges/user-triggered-agents.json
                          (Google-Agent, user-triggered; Google-owned ranges)
+    claude-agent         claude.com/.well-known/sail  (Claude-Agent; SAIL file,
+                         see below)
 
   Schema: {"creationTime": "...",
            "prefixes": [{"ipv4Prefix": "a.b.c.d/n"} | {"ipv6Prefix": "x::/n"}, ...]}
+
+  except claude-agent: an Anthropic SAIL file (schema
+  "draft-kelley-webbotauth-sail-*", a TOML subset) read by an own fail-closed
+  parser -- top-level `key = value` (basic "string", integer, bool, RFC 3339
+  datetime), [[prefix_sets]] / [[services]] tables, arrays of basic strings,
+  `#` comments; anything else is refused. The ipv4_prefixes / ipv6_prefixes of
+  ALL [[prefix_sets]] are taken (bare IPs become /32 / /128); `modified` is
+  reported as the creationTime.
 
 Keep the two classes in separate files (one run per group): a list loaded as
 `crawler` verifies a search-engine UA, one loaded as `ai_crawler` an AI-crawler
@@ -96,6 +106,7 @@ import datetime
 import ipaddress
 import json
 import os
+import re
 import sys
 import tempfile
 import collections
@@ -103,9 +114,11 @@ import urllib.parse
 import urllib.request
 
 
-class Preset(collections.namedtuple("Preset", "name cls url")):
-    """One named source: its waf_verified_bot class and its HTTPS URL. The
-    fetch is pinned to the URL's own host (`host`)."""
+class Preset(collections.namedtuple("Preset", "name cls url fmt",
+                                    defaults=("json",))):
+    """One named source: its waf_verified_bot class, its HTTPS URL and its
+    document format (a FORMATS key). The fetch is pinned to the URL's own host
+    (`host`)."""
     __slots__ = ()
 
     @property
@@ -113,9 +126,9 @@ class Preset(collections.namedtuple("Preset", "name cls url")):
         return urllib.parse.urlsplit(self.url).hostname
 
 
-# Reviewed sources only (each publishes the {"prefixes": [...]} schema above at
-# a stable URL on the operator's own domain, and the bot's UA is verifiable
-# against it).
+# Reviewed sources only (each publishes the {"prefixes": [...]} schema above --
+# claude-agent: a SAIL file -- at a stable URL on the operator's own domain,
+# and the bot's UA is verifiable against it).
 #   - google-agent: Google's crawler docs (crawlers-fetchers/
 #     google-user-triggered-fetchers, "Google-Agent" entry) say Google-Agent --
 #     agents hosted on Google infrastructure acting on a user request -- "uses
@@ -123,6 +136,11 @@ class Preset(collections.namedtuple("Preset", "name cls url")):
 #     from the App Engine tenant-zone fetchers set below. Its IPv6 ranges are
 #     Google-owned 2001:4860::/32 space; same schema and host
 #     (developers.google.com) as the other Google presets.
+#   - claude-agent: the one non-JSON source. Anthropic publishes the Claude-
+#     Agent egress addresses as a SAIL file (draft-kelley-webbotauth-sail) at
+#     claude.com/.well-known/sail -- same host as the `anthropic` preset,
+#     separate file. Every [[prefix_sets]] in it is taken, not only the sets
+#     the Claude-Agent [[services]] entry names (operator decision).
 # Deliberately NOT presets:
 #   - Google user-triggered-fetchers.json: the ranges' rDNS is
 #     *.gae.googleusercontent.com, i.e. Google App Engine -- any App Engine
@@ -160,6 +178,7 @@ PRESETS = collections.OrderedDict((p.name, p) for p in (
     Preset("mistral-index", "ai_crawler", "https://mistral.ai/mistralai-index-ips.json"),
     Preset("google-agent", "ai_crawler",
            "https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json"),
+    Preset("claude-agent", "ai_crawler", "https://claude.com/.well-known/sail", "sail"),
 ))
 
 # --source group name -> preset names (a group is exactly one class)
@@ -244,7 +263,26 @@ def read_input(path):
     return data
 
 
-def parse(data, label, max_v4=16, max_v6=32):
+def check_prefix(raw, want, where, label, max_v4, max_v6):
+    """One published prefix -> ip_network, or RegenError: must be a string,
+    parse strictly (no host bits; a bare address becomes /32 or /128), be
+    IPv`want` and not broader than /max_v4 / /max_v6."""
+    if not isinstance(raw, str):
+        raise RegenError("%s: %s value is not a string" % (label, where))
+    try:
+        net = ipaddress.ip_network(raw.strip(), strict=True)
+    except ValueError as e:
+        raise RegenError("%s: %s invalid prefix %r: %s" % (label, where, raw, e))
+    if net.version != want:
+        raise RegenError("%s: %s %s is not IPv%d" % (label, where, raw, want))
+    limit, opt = (max_v4, "--max-v4-prefix") if want == 4 else (max_v6, "--max-v6-prefix")
+    if net.prefixlen < limit:
+        raise RegenError("%s: %s %s is broader than /%d (%s); "
+                         "refusing" % (label, where, net, limit, opt))
+    return net
+
+
+def parse_json(data, label, max_v4=16, max_v6=32):
     """
     Parse one range document. Returns (creationTime-or-None, [ip_network...]).
     Raises RegenError on any schema / prefix problem, including a prefix
@@ -271,22 +309,191 @@ def parse(data, label, max_v4=16, max_v6=32):
             raise RegenError("%s: prefixes[%d] needs exactly one of "
                              "ipv4Prefix / ipv6Prefix" % (label, i))
         raw, want = (v4, 4) if v4 is not None else (v6, 6)
-        if not isinstance(raw, str):
-            raise RegenError("%s: prefixes[%d] value is not a string" % (label, i))
-        try:
-            net = ipaddress.ip_network(raw.strip(), strict=True)
-        except ValueError as e:
-            raise RegenError("%s: prefixes[%d] invalid prefix %r: %s"
-                             % (label, i, raw, e))
-        if net.version != want:
-            raise RegenError("%s: prefixes[%d] %s is not IPv%d"
-                             % (label, i, raw, want))
-        limit, opt = (max_v4, "--max-v4-prefix") if want == 4 else (max_v6, "--max-v6-prefix")
-        if net.prefixlen < limit:
-            raise RegenError("%s: prefixes[%d] %s is broader than /%d (%s); "
-                             "refusing" % (label, i, net, limit, opt))
-        nets.append(net)
+        nets.append(check_prefix(raw, want, "prefixes[%d]" % i, label,
+                                 max_v4, max_v6))
     return ctime, nets
+
+
+# --- SAIL (claude-agent): own minimal TOML-subset parser, fail-closed -------
+SAIL_SCHEMA_PREFIX = "draft-kelley-webbotauth-sail-"
+SAIL_TABLE_ARRAYS = ("prefix_sets", "services")
+_SAIL_KEY = re.compile(r"[A-Za-z0-9_-]+\Z")
+_SAIL_HEADER = re.compile(r"\[\[\s*([A-Za-z0-9_-]+)\s*\]\]\Z")
+_SAIL_STRING = re.compile(r'"([^"]*)"\Z')
+_SAIL_INT = re.compile(r"[+-]?(?:0|[1-9][0-9]*)\Z")
+_SAIL_DATETIME = re.compile(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?"
+                            r"(?:[Zz]|[+-]\d{2}:\d{2})\Z")
+
+
+def _sail_code(line, label, lineno):
+    """`line` without its `#` comment (a `#` inside a "string" is kept).
+    Refuses literal 'strings', backslash escapes and a string left open at the
+    end of the line (basic strings never span lines)."""
+    in_str = False
+    for i, c in enumerate(line):
+        if in_str:
+            if c == '"':
+                in_str = False
+            elif c == "\\":
+                raise RegenError("%s: line %d: escape sequences in strings are "
+                                 "not supported" % (label, lineno))
+        elif c == '"':
+            in_str = True
+        elif c == "'":
+            raise RegenError("%s: line %d: literal (single-quoted) strings are "
+                             "not supported" % (label, lineno))
+        elif c == "#":
+            return line[:i]
+    if in_str:
+        raise RegenError("%s: line %d: unterminated string" % (label, lineno))
+    return line
+
+
+def _sail_array(text, label, lineno):
+    """Parse an array of basic strings; `text` is everything after the `[`
+    (comments already removed, lines joined by \\n). Returns (items, text
+    after the `]`), or None when the `]` has not been reached yet."""
+    items, pos, n = [], 0, len(text)
+    while True:
+        while pos < n and text[pos] in " \t\r\n":
+            pos += 1
+        if pos == n:
+            return None
+        if text[pos] == "]":
+            return items, text[pos + 1:]
+        if text[pos] != '"':
+            raise RegenError("%s: line %d: array elements must be basic "
+                             "\"strings\"" % (label, lineno))
+        end = text.index('"', pos + 1)     # _sail_code: strings are closed
+        items.append(text[pos + 1:end])
+        pos = end + 1
+        while pos < n and text[pos] in " \t\r\n":
+            pos += 1
+        if pos == n:
+            return None
+        if text[pos] == ",":
+            pos += 1
+        elif text[pos] != "]":
+            raise RegenError("%s: line %d: expected ',' or ']' in array"
+                             % (label, lineno))
+
+
+def _sail_scalar(value, label, lineno):
+    m = _SAIL_STRING.match(value)
+    if m:
+        return m.group(1)
+    if value in ("true", "false"):
+        return value == "true"
+    if _SAIL_INT.match(value):
+        return int(value)
+    if _SAIL_DATETIME.match(value):
+        return value                       # kept as the string it is
+    if value.startswith("{"):
+        raise RegenError("%s: line %d: inline tables are not supported"
+                         % (label, lineno))
+    raise RegenError("%s: line %d: unsupported value %r" % (label, lineno, value))
+
+
+def parse_sail_toml(text, label):
+    """
+    The TOML subset a SAIL file uses -> dict: top-level `key = value` (basic
+    "string", integer, bool, RFC 3339 datetime kept as a string), arrays of
+    basic strings (multi-line, trailing comma, empty), [[prefix_sets]] /
+    [[services]] arrays of tables (-> lists of dicts), `#` comments. Anything
+    else -- other table headers, inline tables, literal strings, escapes,
+    dotted / quoted keys, floats, unterminated arrays, duplicate keys -- is a
+    RegenError.
+    """
+    top = {}
+    cur = top
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        lineno = i + 1
+        code = _sail_code(lines[i], label, lineno).strip()
+        i += 1
+        if not code:
+            continue
+        if code.startswith("["):
+            m = _SAIL_HEADER.match(code)
+            if not m or m.group(1) not in SAIL_TABLE_ARRAYS:
+                raise RegenError("%s: line %d: unsupported table header %r (only "
+                                 "[[prefix_sets]] / [[services]])"
+                                 % (label, lineno, code))
+            arr = top.setdefault(m.group(1), [])
+            if not isinstance(arr, list) or any(not isinstance(t, dict) for t in arr):
+                raise RegenError("%s: line %d: duplicate key %r"
+                                 % (label, lineno, m.group(1)))
+            cur = {}
+            arr.append(cur)
+            continue
+        key, eq, value = code.partition("=")
+        key, value = key.strip(), value.strip()
+        if not eq or not _SAIL_KEY.match(key):
+            raise RegenError("%s: line %d: expected `key = value` with a bare key, "
+                             "got %r" % (label, lineno, code))
+        if key in cur:
+            raise RegenError("%s: line %d: duplicate key %r" % (label, lineno, key))
+        if value.startswith("["):
+            buf, got = value[1:], None
+            while True:
+                got = _sail_array(buf, label, lineno)
+                if got is not None:
+                    break
+                if i >= len(lines):
+                    raise RegenError("%s: line %d: unterminated array %r"
+                                     % (label, lineno, key))
+                buf += "\n" + _sail_code(lines[i], label, i + 1)
+                i += 1
+            items, rest = got
+            if rest.strip():
+                raise RegenError("%s: line %d: unexpected text after array %r"
+                                 % (label, lineno, key))
+            cur[key] = items
+        else:
+            cur[key] = _sail_scalar(value, label, lineno)
+    return top
+
+
+def parse_sail(data, label, max_v4=16, max_v6=32):
+    """
+    Parse one SAIL file (schema draft-kelley-webbotauth-sail-*). Returns
+    (modified-or-None, [ip_network...]) with the ipv4_prefixes / ipv6_prefixes
+    of ALL [[prefix_sets]]; the same per-prefix checks as the JSON parser.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise RegenError("%s: not valid UTF-8: %s" % (label, e))
+    doc = parse_sail_toml(text, label)
+    schema = doc.get("schema")
+    if not isinstance(schema, str) or not schema.startswith(SAIL_SCHEMA_PREFIX):
+        raise RegenError("%s: schema %r is not %s* (not a SAIL file)"
+                         % (label, schema, SAIL_SCHEMA_PREFIX))
+    modified = doc.get("modified")
+    sets = doc.get("prefix_sets", [])
+    if not isinstance(sets, list) or any(not isinstance(s, dict) for s in sets):
+        raise RegenError("%s: prefix_sets must be [[prefix_sets]] tables" % label)
+
+    nets = []
+    for s, pset in enumerate(sets):
+        for key, want in (("ipv4_prefixes", 4), ("ipv6_prefixes", 6)):
+            raws = pset.get(key, [])
+            if not isinstance(raws, list):
+                raise RegenError("%s: prefix_sets[%d].%s is not an array"
+                                 % (label, s, key))
+            for j, raw in enumerate(raws):
+                nets.append(check_prefix(raw, want, "prefix_sets[%d].%s[%d]"
+                                         % (s, key, j), label, max_v4, max_v6))
+    return (modified if isinstance(modified, str) else None), nets
+
+
+FORMATS = {"json": parse_json, "sail": parse_sail}
+
+
+def parse(data, label, max_v4=16, max_v6=32, fmt="json"):
+    """Parse one downloaded document with its format's parser (FORMATS)."""
+    return FORMATS[fmt](data, label, max_v4, max_v6)
 
 
 def sort_key(net):
@@ -430,13 +637,14 @@ def main(argv=None):
     cls = "crawler"
 
     if a.input:
-        jobs = [(path, None, lambda path=path: read_input(path)) for path in a.input]
+        jobs = [(path, None, "json", lambda path=path: read_input(path))
+                for path in a.input]
     else:
         # per-source pin: a preset only ever talks to its own host, a --url
         # to the legacy default hosts; --allow-host extends every pin
-        targets = [(u, frozenset(DEFAULT_HOSTS) | extra) for u in a.url]
+        targets = [(u, frozenset(DEFAULT_HOSTS) | extra, "json") for u in a.url]
         presets = select_presets(a)
-        targets += [(p.url, frozenset({p.host}) | extra) for p in presets]
+        targets += [(p.url, frozenset({p.host}) | extra, p.fmt) for p in presets]
         classes = {p.cls for p in presets} | ({"crawler"} if a.url else set())
         if len(classes) > 1:
             sys.stderr.write("regen-verified-crawler: warning: mixing crawler "
@@ -444,18 +652,18 @@ def main(argv=None):
                              "file per class\n")
         elif classes:
             cls = classes.pop()
-        jobs = [(u, pin, lambda u=u, pin=pin: fetch(u, a.timeout, pin))
-                for u, pin in targets]
+        jobs = [(u, pin, fmt, lambda u=u, pin=pin: fetch(u, a.timeout, pin))
+                for u, pin, fmt in targets]
 
     try:
         # refuse a disallowed source before any network traffic at all
-        for u, pin, _ in jobs:
+        for u, pin, _, _ in jobs:
             if pin is not None:
                 check_url(u, pin)
         seen = set()
         sources = []
-        for label, _, load in jobs:
-            ctime, nets = parse(load(), label, a.max_v4_prefix, a.max_v6_prefix)
+        for label, _, fmt, load in jobs:
+            ctime, nets = parse(load(), label, a.max_v4_prefix, a.max_v6_prefix, fmt)
             sources.append((label, ctime, len(nets)))
             seen.update(nets)
 

@@ -666,7 +666,9 @@ prints each preset's name, class and URL. Two groups cover a whole class:
 `openai-chatgpt-user`, `openai-adsbot`, `anthropic`, `perplexity-bot`,
 `perplexity-user`, `duckassistbot`, `commoncrawl`, `mistral-user`,
 `mistral-index`, `google-agent` — Google-Agent's Google-owned
-`user-triggered-agents.json`); an unknown name is a usage error. `--bing` is kept as an alias
+`user-triggered-agents.json`, `claude-agent` — Claude-Agent's SAIL file
+`https://claude.com/.well-known/sail`, read by an own fail-closed TOML-subset
+parser, all prefix sets taken); an unknown name is a usage error. `--bing` is kept as an alias
 that adds `bing` (to the Google default). `--url` fetches an explicit URL
 instead of the default and may be combined with `--source` (a host other than
 `developers.google.com` / `www.bing.com` also needs `--allow-host`);

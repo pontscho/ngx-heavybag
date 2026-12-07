@@ -302,9 +302,15 @@ into the repo's `lists/`.
   `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:list_sources`).
   Two group names select a whole class: `crawler` (Google common and special
   crawlers, Bing, Applebot, DuckDuckBot, Seznam) and `ai_crawler` (OpenAI,
-  Anthropic, Perplexity, DuckAssistBot, Common Crawl, Mistral, and
-  `google-agent`: Google-Agent's `user-triggered-agents.json`)
+  Anthropic, Perplexity, DuckAssistBot, Common Crawl, Mistral,
+  `google-agent`: Google-Agent's `user-triggered-agents.json`, and
+  `claude-agent`: Claude-Agent's SAIL file at `claude.com/.well-known/sail`)
   (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:GROUPS`).
+  `claude-agent` is the one non-JSON preset: its own fail-closed parser
+  accepts only the TOML subset a SAIL file uses, requires a
+  `draft-kelley-webbotauth-sail-` schema, and takes the prefixes of every
+  `[[prefix_sets]]` table, bare addresses as /32 or /128
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:parse_sail`).
   Names are expanded and de-duplicated in first-seen order; an unknown name is
   a usage error, exit 2
   (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:select_presets`).
