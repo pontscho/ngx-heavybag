@@ -9,9 +9,10 @@ sources:
   - modules/ngx_http_heavybag/config
   - cmake/Versions.cmake
 verified:
-  commit: cc3d722
-  date: 2026-11-19
+  commit: e3aa83b
+  date: 2026-12-07
 links:
+  - verified-crawler-geo-exemption
   - threat-model
   - mail-authhttp
   - build-matrix
@@ -51,10 +52,14 @@ The HTTP head adds the request-aware layers (UA classification + signatures in
 `modules/ngx_http_heavybag/src/heavybag_match.c`, descriptive UA parse in
 `modules/ngx_http_heavybag/src/heavybag_ua_parse.c`, JA4 + spoof in
 `modules/ngx_http_heavybag/src/heavybag_ja4.c`). The only shared state is the
-read-only mmap'd geo DB `modules/ngx_http_heavybag/src/heavybag_geo.c` and two
+read-only mmap'd geo DB `modules/ngx_http_heavybag/src/heavybag_geo.c`, two
 lock-free shm zones — the rate limiter
 `modules/ngx_http_heavybag/src/heavybag_rate.c` and the statistics endpoint
-`modules/ngx_http_heavybag/src/heavybag_status.c`. Full directive reference,
+`modules/ngx_http_heavybag/src/heavybag_status.c` — and, only when
+`waf_rdns_cache` is configured, a mutex-guarded slab zone caching
+forward-confirmed reverse DNS results
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_set_rdns_cache`.
+Full directive reference,
 build instructions, and per-head behaviour live in `README.md`.
 
 The reputation *configuration* is shared too, not only the decision: the
@@ -81,6 +86,20 @@ drift apart on inheritance or validation order.
   `waf_mail_failopen` (default on) still allows an *authenticated* request whose
   `Client-IP` is missing or unparseable, by design `README.md`. Details in
   [[mail-authhttp]].
+- **Verified crawlers can pass the geo whitelist, and nothing else is
+  lifted.** With `waf_geo_whitelist_verified_bot on` (HTTP only), a
+  `crawler` / `ai-crawler` UA whose IP is in its class's `waf_verified_bot`
+  list passes a `geo_whitelist` miss. As a fallback, so does one that passes
+  forward-confirmed reverse DNS against `waf_verified_bot_rdns` suffixes; that
+  check is asynchronous on the core resolver and fails closed. Every other
+  reputation deny and every later stage still applies, and the allow renders
+  `$waf_reason=verified_bot`
+  `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`.
+  The rationale is in [[verified-crawler-geo-exemption]].
+- **The default allowlist scope skips everything after it.** With
+  `waf_allowlist_scope full` (the default), an allowlisted client skips every
+  later stage, the fake-bot check included. The scope directive is HTTP-only;
+  the stream head always behaves as `full` `README.md`.
 - **Subrequests are not re-inspected.** Only the main request runs the
   pipeline (`r != r->main` bail), so a stricter ruleset on a subrequest's target
   location never applies `README.md`.
@@ -101,8 +120,9 @@ drift apart on inheritance or validation order.
 
 ## Subsystems (by source directory)
 
-- **HTTP module glue** — directives, phases, merge, `$waf_*` variables
-  `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c`.
+- **HTTP module glue** — directives, phases, merge, `$waf_*` variables, and
+  the asynchronous FCrDNS verifier with its shared result cache
+  `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_rdns_verify`.
 - **Reputation core** — the shared allow/block/geo/asn/flag/country decision
   plus the shared rep-conf merge/validate/setter layer
   `modules/ngx_http_heavybag/src/heavybag_reputation.c`.
@@ -135,6 +155,9 @@ drift apart on inheritance or validation order.
 - [[honeypot-B-plan]] — detect-mode FP/TP replay harness (decision record).
 - [[stats-implementation-plan]] — statistics / status subsystem design.
 - [[user-agent-plan]] — descriptive UA parser + JA4/UA spoof design.
+- [[verified-crawler-geo-exemption]] — why verified crawlers may pass the geo
+  whitelist: CIDR first, FCrDNS fallback, ASN-only and shared-cloud suffixes
+  rejected (decision record).
 - [[stress-testing]] — operational stress/load testing guide.
 - [[stress-campaign]] — stress campaign ledger and result tables.
 - [[qa-findings]] — QA hardening campaign findings ledger and fix dispositions.

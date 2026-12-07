@@ -16,8 +16,8 @@ sources:
   - modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_set_mail_secret
   - modules/ngx_http_heavybag/tests/unit/test-authhttp.c
 verified:
-  commit: 35d6bb3
-  date: 2026-11-04
+  commit: e3aa83b
+  date: 2026-12-07
 links:
   - overview
   - qa-findings

@@ -8,11 +8,11 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_status.c
   - modules/ngx_http_heavybag/src/heavybag_status.h
 verified:
-  commit: c131f98
-  date: 2026-11-04
-  date: 2026-06-21
+  commit: e3aa83b
+  date: 2026-12-07
 links:
   - overview
+  - verified-crawler-geo-exemption
 ---
 # Implementation Plan: heavybag Statistics / Status Module
 
@@ -917,3 +917,41 @@ integration tests below (drive distinct countries, assert table contents).
 - [ ] No client IP / PII in any output format
 - [ ] One geo lookup per request verified
 - [ ] Existing heavybag behaviour unregressed (`$waf_type`, all verdicts, status codes)
+
+## Post-ship note: verified-crawler and rDNS counters (2026-12)
+
+This plan predates the verified-crawler geo exemption
+([[verified-crawler-geo-exemption]]). The data model above is the plan as
+written; the current code adds the following.
+
+- **New allow reason `verified_bot`.** It is appended to the reason enum as
+  `HEAVYBAG_REASON_VERIFIED_BOT`, so the mirrored constant in the standalone
+  status header went from 17 to 18 (`HEAVYBAG_REASON_MAX`,
+  `modules/ngx_http_heavybag/src/heavybag_status.h`;
+  `modules/ngx_http_heavybag/src/heavybag_rep.h`). Like `allowlist`, it is
+  never a block. Its `blocked` / `would_block` / `denied` slots exist only
+  because every per-reason array is `HEAVYBAG_REASON_MAX` wide, and they stay
+  0.
+- **Five new HTTP counters in the shm struct**, placed after
+  `http_allowlist_hits`: `http_verified_bot_geo_bypass` (geo-whitelist verdicts
+  lifted for a verified crawler) and `http_rdns_lookups` / `http_rdns_cache_hits`
+  / `http_rdns_verified` / `http_rdns_failed`. The four rDNS counters count DNS
+  operations and cache decisions, not client requests
+  (`modules/ngx_http_heavybag/src/heavybag_status.h`). The snapshot copies them
+  (`modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_stat_snapshot`).
+  All three serializers render them: plain `http_*`
+  (`modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_status_plain`),
+  JSON `http.verified_bot_geo_bypass` / `http.rdns_*`
+  (`modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_status_json`),
+  and Prometheus `heavybag_http_*_total`
+  (`modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_status_prometheus`).
+  The unit test's distinct-value snapshot case covers the new fields
+  (`modules/ngx_http_heavybag/tests/unit/test-stat-cc.c`).
+- **Main conf** gained `rdns_zone`, the `waf_rdns_cache` shm zone. That zone
+  is a separate, mutex-guarded slab cache owned by the module glue, not part
+  of the lock-free status zone (`modules/ngx_http_heavybag/src/heavybag_status.h`).
+- **Layout signature.** The struct grew, so `HEAVYBAG_STAT_SHM_LAYOUT`
+  changes with it (`modules/ngx_http_heavybag/src/heavybag_status.h`). A reload
+  that re-attaches an old-layout status zone is refused with the "layout
+  changed" EMERG. Deploying this build needs a full restart anyway (new
+  `.so`), and the status counters start from zero.

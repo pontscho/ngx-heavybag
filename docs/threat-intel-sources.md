@@ -13,15 +13,18 @@ sources:
   - modules/ngx_http_heavybag/lists/ja4.list
   - modules/ngx_http_heavybag/lists/verified-crawler.list
   - modules/ngx_http_heavybag/tools/regen-ja4-list.py
+  - modules/ngx_http_heavybag/tools/regen-verified-crawler.py
   - modules/ngx_http_heavybag/src/heavybag_match.c:ngx_http_heavybag_verified_bot_compile
   - cmake/Versions.cmake
 verified:
-  commit: cc3d722
-  date: 2026-11-19
+  commit: e3aa83b
+  date: 2026-12-07
 links:
   - threat-model
   - honeypot-B-plan
   - build-matrix
+  - verified-crawler-geo-exemption
+  - data-file-updates
 ---
 # External Threat-Intel Sources for Header-Attack Fixtures
 
@@ -49,6 +52,9 @@ signatures, query-arg signatures, and CIDR-based **fake-bot** verification
 `waf_cookie_list` / `waf_args_list` in
 `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c`; the fake-bot CIDR
 table `modules/ngx_http_heavybag/src/heavybag_match.c:ngx_http_heavybag_verified_bot_compile`).
+The same per-class CIDR lists also gate the verified-crawler exemption from
+`waf_geo_whitelist` (`waf_geo_whitelist_verified_bot`, §7.2 and
+[[verified-crawler-geo-exemption]]).
 
 Two classes of source follow:
 - **§1 — feeds existing matchers** (UA / fake-bot / referer): direct TP fixture.
@@ -202,15 +208,21 @@ record that the export is frozen since 2026-05-15
 
 ### 7.2 Verified-crawler IP-range endpoints (fake-bot CIDR half)
 
-The fake-bot check matches a `crawler` / `ai-crawler` request's client IP
-against a CIDR list loaded by `waf_verified_bot`
+The fake-bot check and the geo-whitelist exemption
+([[verified-crawler-geo-exemption]]) both match a `crawler` / `ai-crawler`
+request's client IP against a CIDR list loaded by `waf_verified_bot`
 (`modules/ngx_http_heavybag/src/heavybag_match.c:ngx_http_heavybag_verified_bot_compile`).
 The module never parses JSON; the list is produced offline from the operators'
-published JSON ranges. **No in-repo fetcher exists**: `README.md` and the
-`modules/ngx_http_heavybag/lists/verified-crawler.list` header describe an
-offline cron job, but no script under `modules/ngx_http_heavybag/tools/`
-implements it. Both name Google's current `common-crawlers.json` endpoint and
-note its 2026-03-31 rename from `googlebot.json`.
+published JSON ranges by
+`modules/ngx_http_heavybag/tools/regen-verified-crawler.py`. The generator
+fetches Google's `common-crawlers.json` by default, adds Bing's `bingbot.json`
+with `--bing`, and takes other operators' files through `--url` plus
+`--allow-host` or offline `--input` files
+(`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:main`). The
+operator procedure is in [[data-file-updates]]. The
+`modules/ngx_http_heavybag/lists/verified-crawler.list` header names the
+generator and keeps the note on Google's 2026-03-31 rename from
+`googlebot.json`. The committed list stays a documentation-range test fixture.
 
 Endpoints confirmed live on 2026-11-04 (researched, not code-verified):
 
@@ -225,17 +237,31 @@ Endpoints confirmed live on 2026-11-04 (researched, not code-verified):
 | DuckDuckGo | https://duckduckgo.com/duckduckbot.json | |
 | Mistral | `mistral.ai/mistralai-user-ips.json` | |
 
-**Per-operator range verification is not built, by decision (researched
+**Fake-bot hardening needed no extra work under a narrow whitelist (researched
 2026-11-04, not code-verified).** On the live edge no claimed-bot request
 reached the upstream with a 200, and about 99% of claimed-bot traffic came from
 the wrong ASN, almost all of it one GCP fleet (AS396982) rotating its UA
 ([[threat-model]] §8). Under a narrow `waf_geo_whitelist` that
 traffic is already refused by the reputation stage, which runs before the
 fake-bot stage
-(`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`),
-so a per-operator
-CIDR/ASN fetcher for the endpoints above was judged not worth building.
-Revisit it if the whitelist is relaxed.
+(`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`).
+So a per-operator fetcher for every endpoint above was judged not worth
+building for fake-bot purposes. Revisit that if the whitelist is relaxed.
+
+**What changed later: verified crawlers through the whitelist.** The
+whitelist also hides the site from the crawlers an operator wants to be
+indexed by. `waf_geo_whitelist_verified_bot` now lifts only the
+`geo_whitelist` verdict for a crawler UA whose IP is in its class's
+`waf_verified_bot` list. As a fallback, it also lifts it for an IP that passes
+forward-confirmed reverse DNS against `waf_verified_bot_rdns` suffixes
+(`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`).
+The generator above was added for that, and covers Google and, optionally,
+Bing; the other endpoints in the table need `--url`/`--allow-host`. The
+rationale lives in [[verified-crawler-geo-exemption]]: CIDR lists are primary,
+rDNS is a fallback only, ASN-only exemption is rejected because Google's
+AS15169 also carries Google Cloud tenants, and shared-tenant zones such as
+`googleusercontent.com` are refused as rDNS suffixes. The rotating-UA cloud
+fleet above verifies neither way and keeps its 404.
 
 ### 7.3 Geo DB
 

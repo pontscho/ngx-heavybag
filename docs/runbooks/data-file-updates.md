@@ -17,16 +17,18 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_rate.c
   - modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c
   - modules/ngx_http_heavybag/tools/regen-ja4-list.py
+  - modules/ngx_http_heavybag/tools/regen-verified-crawler.py
   - modules/ngx_http_heavybag/tests/run-config-tests.sh
   - cmake/Tests.cmake
 verified:
-  commit: cc3d722
-  date: 2026-11-19
+  commit: e3aa83b
+  date: 2026-12-07
 links:
   - overview
   - threat-intel-sources
   - threat-model
   - build-matrix
+  - verified-crawler-geo-exemption
 ---
 
 # Updating heavybag data files (lists, JA4 table, geo DB) on a running server
@@ -53,7 +55,7 @@ module `.so` always does (see [what needs a restart](#what-needs-a-restart-inste
 | `waf_args_list`, `waf_cookie_list`, `waf_referer_list` | action-bucket regex list | EMERG | EMERG |
 | `waf_scanner_ua_list`, `waf_ai_crawler_list`, `waf_crawler_list`, `waf_bot_list` | UA regex list | EMERG (bad regex) | EMERG |
 | `waf_ja4_list` | JA4 → family table | WARN, line skipped | EMERG |
-| `waf_verified_bot <crawler\|ai_crawler> <path>` | CIDR list | EMERG | EMERG |
+| `waf_verified_bot <crawler\|ai_crawler> <path>` (read by `waf_fake_bot_block` and `waf_geo_whitelist_verified_bot`) | CIDR list | EMERG | EMERG |
 | `waf_geo_db` (http and stream) | IPFire libloc binary | EMERG | EMERG |
 
 All are valid in http main/srv/loc (`waf_geo_db` also in stream main/srv). A
@@ -65,7 +67,10 @@ level is rejected as duplicate.
 Not file-backed (values inline in nginx.conf; use `include` to keep them in
 separate files): `waf_blocklist`, `waf_allowlist`, `waf_trusted_proxy`,
 `waf_geo_block`, `waf_geo_whitelist`, `waf_asn_block`, `waf_flag_block`,
-`waf_method_allow` / `waf_method_deny`. The descriptive UA parser
+`waf_method_allow` / `waf_method_deny`, `waf_geo_whitelist_verified_bot`, the
+rDNS suffixes of `waf_verified_bot_rdns` and the `waf_rdns_cache` zone
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_set_verified_bot_rdns`.
+The descriptive UA parser
 (`$waf_ua_*`) is compiled in; changing it means rebuilding the module.
 
 ## File formats and their traps
@@ -114,8 +119,10 @@ line goes to `ngx_ptocidr`, so an inline comment aborts the config with
 accepted. A file with no usable CIDR loads with a WARN and switches the
 fake-bot check off for that class. The two `verified-crawler*.list` files in
 the repo are test fixtures (documentation ranges and loopback), not real
-crawler ranges, and nothing in the repo generates a real one
-(see [threat-intel-sources](../threat-intel-sources.md)).
+crawler ranges. Generate the real list on the server with
+`modules/ngx_http_heavybag/tools/regen-verified-crawler.py` (see
+[Verified-crawler list regeneration](#verified-crawler-list-regeneration)
+and [threat-intel-sources](../threat-intel-sources.md) §7.2).
 
 **Geo DB** (IPFire `location.db`, used as downloaded). The loader checks size
 (4200 B to 512 MiB), magic, a mandatory ECDSA P-521/SHA-512 signature against
@@ -137,6 +144,14 @@ reads a half-written file fails or loads it truncated.
   re-verified (twice if `waf_geo_db` is set in both http and stream).
 - All parsed data lives in the cycle pool, one copy per reload; nothing
   list-derived is in shared memory.
+- The `waf_rdns_cache` zone (forward-confirmed reverse DNS results) is not
+  list-derived. On a reload at the same zone size the new cycle re-attaches
+  the previous cycle's tree, so cached verdicts survive
+  `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_rdns_init_zone`.
+  A changed suffix list takes effect at once anyway: the cache stores the PTR
+  hostname, and the suffix check is re-applied when an entry is read. Changing
+  the zone size is untested here; at worst the cache starts empty, which
+  costs fresh lookups and not correctness.
 - `waf_status` counters survive the reload if the zone size and the vhost count
   are unchanged. A changed vhost count resets them (NOTICE
   `vhost count changed …, counters reset`).
@@ -178,7 +193,9 @@ ARGS="-p /var/lib/nginx -c $CONF/nginx.conf"  # the -p/-c the service runs with
    that matches served traffic is a false positive the fixture-based replay
    gate cannot see.
 3. **Stage** the files the server's config actually references (do not ship
-   the `verified-crawler*.list` test fixtures):
+   the `verified-crawler*.list` test fixtures; the real verified-crawler list
+   is generated on the server, see
+   [Verified-crawler list regeneration](#verified-crawler-list-regeneration)):
    ```sh
    ssh $HOST 'mkdir -p ~/hb-lists-stage'
    scp modules/ngx_http_heavybag/lists/{scanners,scanner-ua,ai-crawler,crawler,bot,args,cookie,referer,ja4}.list $HOST:hb-lists-stage/
@@ -264,6 +281,48 @@ label with a UA fallback, and drops keys claimed by more than one family. It
 writes straight onto `<out>`, so point it at a temporary path and rename. The
 upstream export has been frozen since 2026-05-15, so a re-run reproduces the
 current 982-entry table.
+
+## Verified-crawler list regeneration
+
+`modules/ngx_http_heavybag/tools/regen-verified-crawler.py --output <path>`
+(python3, stdlib only) turns the crawler operators' published IP-range JSON
+into the one-CIDR-per-line file `waf_verified_bot` loads. Both
+`waf_fake_bot_block` and `waf_geo_whitelist_verified_bot` use that file.
+Run it on the server, from cron, and write next to the nginx config, never
+into the repo's `lists/`.
+
+- **Sources.** Google's `common-crawlers.json` by default; `--bing` adds
+  Bing's `bingbot.json`. `--url` replaces the defaults, and a host other than
+  the two default ones must be named with `--allow-host`. `--input <file>`
+  (repeatable) reads pre-downloaded JSON and never touches the network
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:main`).
+- **Fail-closed validation.** HTTPS only. Redirects are followed only to an
+  allowed host over HTTPS
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:check_url`).
+  Every prefix must parse strictly (no host bits) and match its key's family.
+  A prefix broader than `--max-v4-prefix` (default /16) or `--max-v6-prefix`
+  (default /32) aborts the run
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:parse`).
+- **Shrink guard.** A result smaller than `--min` (default 50 unique prefixes)
+  is refused, so a truncated or hijacked download cannot shrink the live list.
+  Pass a lower `--min` only for a deliberately small list. An offline run over
+  a single small file needs it too.
+- **Atomic write.** The list is written to a temp file in the destination
+  directory, fsync'd and renamed over `--output`. On any refusal the old file
+  is left untouched and the exit status is 1
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:write_atomic`).
+  Unlike `regen-ja4-list.py`, it can point straight at the live path.
+- **Then** `nginx -t` and `nginx -s reload`, as for every other list. A cron
+  wrapper should reload only when the generator exited 0 and the file
+  actually changed.
+
+The rDNS fallback (`waf_verified_bot_rdns`) needs no data file. It does need
+a `resolver` for every location it applies to and `waf_rdns_cache` in
+`http{}`, both checked at config load
+(`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_merge_loc_conf`;
+`heavybag_config` V19 series in
+`modules/ngx_http_heavybag/tests/run-config-tests.sh`). Why the CIDR list is
+preferred over rDNS is in [[verified-crawler-geo-exemption]].
 
 ## What needs a restart instead
 

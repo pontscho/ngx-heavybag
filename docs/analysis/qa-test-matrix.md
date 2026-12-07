@@ -16,18 +16,21 @@ sources:
   - modules/ngx_http_heavybag/tests/run-mailauth-fuzz.sh
   - modules/ngx_http_heavybag/tests/run-reputation-precedence.sh
   - modules/ngx_http_heavybag/tests/run-spoof-fuzz.sh
+  - modules/ngx_http_heavybag/tests/fake-dns.py
+  - modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py
   - modules/ngx_http_heavybag/src/heavybag_authhttp.c
   - modules/ngx_http_heavybag/src/heavybag_reputation.c:ngx_http_heavybag_reputation_check
   - modules/ngx_http_heavybag/src/heavybag_ua_parse.c:ngx_http_heavybag_ua_spoof_eval
   - modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_stat_cc_bump
   - cmake/Tests.cmake
 verified:
-  commit: cc3d722
-  date: 2026-11-19
+  commit: e3aa83b
+  date: 2026-12-07
 links:
   - qa-findings
   - qa-subunit-inventory
   - overview
+  - verified-crawler-geo-exemption
 ---
 # QA Test-Matrix Round (Permanent Regression Net)
 
@@ -487,3 +490,70 @@ Closes the critic's fourth (and final) un-probed surface. `ngx_http_heavybag_sta
 **Verdict:** **no production defect.** The collision probe, wrap-around, saturation drop, and full-table-existing-CC paths all behave exactly as documented; the overflow is a clean drop (`cc_overflow`++), never a slot corruption. The relocation is binary-compatible and runtime-identical -- **the full 13-test CTest suite passes against the rebuilt `.so`** (including `heavybag_stat`, which exercises the live per-country cc_bump path). The deployed SSL `.so` was rebuilt and redeployed (a real functional rebuild from the TU move, behaviour-identical, verified by the suite). Files: `src/heavybag_status.{c,h}` (relocate + header-split), `src/ngx_http_heavybag_module.c` (cc_bump removed -> pointer comment), `tests/unit/test-stat-cc.c` (new), `tests/unit/run-unit-tests.sh` (+1 stanza). No new CTest registration (folds into `heavybag_unit`).
 
 **ALL 4 of the critic's un-probed deep-fuzz surfaces are now closed** (authhttp SMTP, reputation verdict-precedence, JA4<->UA spoof self-swap, stat_cc saturation). Each found **no production defect** -- the campaign's Discovery verdict (zero attacker-triggerable memory-corruption / crash / security bypass) holds across the full deep-fuzz sweep.
+
+---
+
+## Extension — verified-crawler geo exemption (2026-12)
+
+Not part of the original campaign. This extends the regression net for
+`waf_geo_whitelist_verified_bot` and its FCrDNS fallback; the rationale is in
+[[verified-crawler-geo-exemption]]. The tests are the source of truth for the
+current case list, so no counts are typed here.
+
+- **VB block in `heavybag_repprec`**
+  (`modules/ngx_http_heavybag/tests/run-reputation-precedence.sh`). The lift
+  sits right after `reputation_check()`, so the precedence harness is where it
+  can be observed. The block asserts:
+  - a crawler UA in its verified range is lifted to `verified_bot`, with the
+    bypass and allowed counters bumped and no geo_whitelist block counted;
+  - each of these keeps the 404: a crawler UA outside the range, a browser or
+    curl UA from inside it, and the flag left at its default (off);
+  - a later stage (args) still blocks a lifted request;
+  - an earlier reputation deny (flag) beats the lift;
+  - a no-record source is not lifted under `waf_flag_block unknown`;
+  - an IPv4-mapped IPv6 client verifies like its IPv4 form;
+  - the counter appears in all three status formats.
+- **RD block in the same harness.** This covers `waf_verified_bot_rdns`
+  against `modules/ngx_http_heavybag/tests/fake-dns.py`, a loopback UDP DNS
+  responder (python3 stdlib, table-driven, with DROP/DELAY names and a
+  per-query log). Its port is OS-chosen and templated into the conf's
+  `resolver`. The block asserts:
+  - a genuine FCrDNS verifies;
+  - a spoofed PTR (forward mismatch) does not;
+  - suffix matching is label-bounded, case-insensitive and tolerates a
+    trailing dot;
+  - a browser UA never triggers a DNS query, and cache hits issue none;
+  - suspend/resume counts the request once;
+  - a PTR timeout fails closed, and so does the single PTR+forward deadline
+    (DELAY names);
+  - concurrent requests from one new address are handled;
+  - an address first seen on an internal-redirect hop verifies;
+  - a client abort during the PTR or the forward step, and a `post_action`
+    redirect while a lookup is pending, cause no crash and leave the worker
+    pid unchanged;
+  - v4-mapped clients verify;
+  - a flood of never-confirming addresses cannot evict CONFIRMED cache
+    entries.
+  Without python3 the RD block is skipped; the suite as a whole still needs
+  the geo DB, as before.
+- **Config net** (`heavybag_config`, the V19 series in
+  `modules/ngx_http_heavybag/tests/run-config-tests.sh`):
+  - class tokens and the flag value;
+  - acceptance at http/server/location, in any directive order;
+  - the `waf_rdns_cache` and `resolver` requirements, including a resolver
+    present only in a sibling location;
+  - duplicate, single-label, empty-label and missing suffixes;
+  - every `waf_rdns_cache` parameter error;
+  - each shared-tenant zone refused, and that match is label-bounded.
+- **Unit layer** (`heavybag_unit`).
+  `modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py`
+  (python3 `unittest`, offline `--input` fixtures, never the network) covers
+  the list generator: parsing and validation, breadth limits, `--min`, atomic
+  write, pinned redirects and usage errors. It is wired into
+  `modules/ngx_http_heavybag/tests/unit/run-unit-tests.sh` and skipped when
+  python3 is absent. `modules/ngx_http_heavybag/tests/unit/test-stat-cc.c`'s
+  distinct-value snapshot case now also covers the five new HTTP counters.
+
+Two unrelated comment-only edits landed in `test-match.c` and
+`test-ja4-extract.c`: stale scratch-path references were reworded, with no
+test change.

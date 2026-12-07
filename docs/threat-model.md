@@ -13,13 +13,14 @@ sources:
   - modules/ngx_http_heavybag/tests/corpus/regression-headers.jsonl
   - reference/geolookup.c
 verified:
-  commit: cc3d722
-  date: 2026-11-19
+  commit: e3aa83b
+  date: 2026-12-07
 links:
   - threat-intel-sources
   - honeypot-B-plan
   - overview
   - qa-subunit-inventory
+  - verified-crawler-geo-exemption
 ---
 # Edge Threat Model & Honeypot Analysis
 
@@ -512,8 +513,23 @@ any particular edge is configured):
   request reached the upstream with a 200. About 99% of claimed-bot traffic
   came from the wrong ASN, almost all of it a single GCP fleet (AS396982)
   rotating UAs. Per-operator CIDR/ASN verification was therefore judged not
-  worth building while a narrow geo whitelist is in force; revisit it if the
-  whitelist is relaxed ([[threat-intel-sources]] §7.2).
+  worth building *as fake-bot hardening* while a narrow geo whitelist is in
+  force; revisit it if the whitelist is relaxed ([[threat-intel-sources]] §7.2).
+  The later verified-crawler exemption (`waf_geo_whitelist_verified_bot`,
+  [[verified-crawler-geo-exemption]]) answers the opposite need, letting
+  genuine crawlers through the whitelist. It is keyed on a published CIDR list
+  or forward-confirmed reverse DNS, never on the ASN, and it refuses
+  shared-tenant zones such as `googleusercontent.com` as rDNS suffixes
+  `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_set_verified_bot_rdns`.
+  So a cloud fleet like this one stays on the `geo_whitelist` 404.
+- **`waf=verified_bot` in a log is an allow, not a block.** A request that the
+  exemption lifted logs reason `verified_bot`. It still runs every later stage,
+  so a later block replaces the reason
+  `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`.
+  On a geo-whitelisted edge with the exemption on, count `verified_bot` lines
+  separately from `geo_whitelist` when reading the bullet on `scanner_*`
+  above. This holds for logs written after the feature shipped; the 2026-11
+  pass predates it.
 
 The pass fed the `2026-11 live-log mining (2026-06..11)` sections of
 `modules/ngx_http_heavybag/lists/ai-crawler.list`,

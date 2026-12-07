@@ -15,13 +15,14 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_reputation.c:ngx_http_heavybag_flag_add
   - modules/ngx_http_heavybag/src/heavybag_stream.c:ngx_stream_heavybag_handler
 verified:
-  commit: bf6aab4
-  date: 2026-11-04
+  commit: e3aa83b
+  date: 2026-12-07
 links:
   - qa-subunit-inventory
   - qa-test-matrix
   - overview
   - threat-model
+  - verified-crawler-geo-exemption
 ---
 # QA Findings Ledger & Fix Dispositions
 
@@ -46,6 +47,17 @@ links:
 The findings below carry their original (pre-fix) line numbers. The fix-round
 dispositions further down were re-verified against the current tree; the
 confirmed-resolved items and their **current** anchors:
+
+> **Re-checked 2026-12-07 (e3aa83b).** The bare line numbers in this list are
+> the 2408c09 snapshot. The verified-crawler / FCrDNS addition
+> ([[verified-crawler-geo-exemption]]) shifted most of
+> `ngx_http_heavybag_module.c` and part of `heavybag_status.c`: the
+> `waf_spoof_block` command entry and the PREACCESS spoof enforcement moved
+> down, and so did the Prometheus per-flag metric. The `path:symbol` anchors are
+> current, every resolution below still holds in substance, and
+> `HEAVYBAG_REASON_SPOOF` is unchanged in `heavybag_rep.h`. The new enum entry
+> `HEAVYBAG_REASON_VERIFIED_BOT` was appended after it, as an allow reason
+> (`modules/ngx_http_heavybag/src/heavybag_rep.h`).
 
 - `ja4-01` (empty-list canonical JA4 `000000000000`) — **RESOLVED.** `ngx_http_heavybag_ja4_build` `modules/ngx_http_heavybag/src/heavybag_ja4.c:171` emits the FoxIO-canonical literal for an empty cipher list (JA4_b `modules/ngx_http_heavybag/src/heavybag_ja4.c:234`) and an empty ext+sigalg list (JA4_c `modules/ngx_http_heavybag/src/heavybag_ja4.c:268`). Original anchor `ja4.c:229-234,257-269`.
 - `config-01` / `module-cfg-v01` (`--without-http_ssl_module` build) — **RESOLVED.** The reason-filter pointer now lives OUTSIDE the `#if (NGX_HTTP_SSL)` guard with an explicit comment `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_next_reason_filter` (declared at module.c:43, installed at module.c:3014, dereferenced at module.c:3058/3074). Original anchor `module.c:39`.

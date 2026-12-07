@@ -10,11 +10,12 @@ sources:
   - modules/ngx_http_heavybag/tests/run-replay-tests.sh
   - modules/ngx_http_heavybag/tests/heavybag-replay-test.conf
 verified:
-  commit: 35d6bb3
-  date: 2026-11-04
+  commit: e3aa83b
+  date: 2026-12-07
 links:
   - threat-model
   - threat-intel-sources
+  - verified-crawler-geo-exemption
 ---
 # Work-stream B — Detect-mode FP/TP Replay (implementation plan)
 
@@ -76,6 +77,14 @@ referer (1100)**; each hit `return`s immediately (first-match-wins). Consequence
 > reason `spoof`) now sits between rate and UA-bot
 > `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`.
 > It is off unless configured, so the replay vhosts below are unaffected.
+>
+> **Re-checked 2026-12-07 (e3aa83b).** One more step the plan predates sits
+> directly after reputation: the verified-crawler geo-whitelist lift
+> (`waf_geo_whitelist_verified_bot`, [[verified-crawler-geo-exemption]]). It
+> only turns a `geo_whitelist` 404 into an allow and never blocks
+> `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`.
+> It needs a `waf_geo_whitelist`, which the replay vhosts do not set, so the
+> replay is unaffected.
 
 - UA-bot (967) precedes scanner-path (1018): with `waf_bot_block on`, the ~30%
   empty-UA traffic lands in `would_block[empty_ua]`, masking the path signal.
@@ -197,6 +206,14 @@ NOT rely on action buckets.
 Full reason-label set (for the FP gate, §6): `scanner_ua, empty_ua, scanner_path,
 asn, method, args, cookie, referer, fake_bot, rate_limit, blocklist, geo,
 geo_whitelist, flag, allowlist`.
+
+> **Re-checked 2026-12-07 (e3aa83b).** The status output now renders two more
+> labels the plan predates: `spoof`, and the allow token `verified_bot`. Every
+> per-reason array is `HEAVYBAG_REASON_MAX` wide, so `http_would_block_verified_bot`
+> exists but structurally stays 0, because the reason is never a block
+> (`modules/ngx_http_heavybag/src/heavybag_rep.h`;
+> `modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_status_plain`).
+> An "all labels delta == 0" FP gate therefore stays valid without changes.
 
 **Counter read + reset (inspector C2):** counters do NOT zero on `nginx -s
 reload` (the shm struct is re-used verbatim, `ngx_http_heavybag_module.c:2244-2248`).

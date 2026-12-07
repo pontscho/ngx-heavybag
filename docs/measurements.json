@@ -1,6 +1,25 @@
 {
   "version": 1,
   "measurements": {
+    "heavybag-src-line-counts": {
+      "description": "Physical line count (newline characters, as wc -l counts) of each ngx_http_heavybag translation unit under modules/ngx_http_heavybag/src/, in the subunit-inventory order. Rendered as a markdown table.",
+      "command": [
+        "perl",
+        "-e",
+        "print qq{| translation unit | lines |\n|---|---:|\n}; for my $f (@ARGV) { open(my $h, q{<}, $f) or die qq{$f: $!\n}; my $n = 0; $n++ while <$h>; close $h; (my $b = $f) =~ s{.*/}{}; print qq{| `$b` | $n |\n} }",
+        "modules/ngx_http_heavybag/src/heavybag_ua_parse.c",
+        "modules/ngx_http_heavybag/src/heavybag_match.c",
+        "modules/ngx_http_heavybag/src/heavybag_geo.c",
+        "modules/ngx_http_heavybag/src/heavybag_rate.c",
+        "modules/ngx_http_heavybag/src/heavybag_ja4.c",
+        "modules/ngx_http_heavybag/src/heavybag_reputation.c",
+        "modules/ngx_http_heavybag/src/heavybag_spoof.c",
+        "modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c",
+        "modules/ngx_http_heavybag/src/heavybag_status.c",
+        "modules/ngx_http_heavybag/src/heavybag_stream.c",
+        "modules/ngx_http_heavybag/src/heavybag_authhttp.c"
+      ]
+    },
     "heavybag-list-entry-counts": {
       "description": "Entries per shipped classifier list under modules/ngx_http_heavybag/lists/: every line that is neither blank nor a '#' comment (one pattern, token or CIDR per line; a trailing action token does not add an entry). Rendered as a markdown table.",
       "command": [
