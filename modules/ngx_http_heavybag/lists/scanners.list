@@ -226,6 +226,39 @@ phpunit/.{0,40}eval-stdin\.php
 (^|/)openapi\.json$
 (^|/)swagger([-_.]|/|$)
 
+# ---- 2026-12 upstream sync (CISA KEV + nuclei-templates, researched 2026-12-07) -----
+# Excluded by decision: ^/rest/v0/ (Xen Orchestra API, a generic-looking route).
+# composer.lock keeps its own rule above; \.lock$ adds lockfiles in general
+# (CRS PR #4962).
+# Cisco IOS XE CVE-2023-20198 (scanners send %77ebui, nginx decodes it)
+^/webui_wsma_https?$
+# LiteLLM CVE-2026-40217
+^/guardrails/test_custom_code
+# Plex CVE-2026-96656/-96655 (/:/prefs, /video/:/transcode) and CVE-2026-96652
+(^|/):/
+^/player/(proxy|timeline)/
+# BeyondTrust CVE-2026-102764
+^/get_rdf$
+# AhsayCBS CVE-2026-105133/-105134
+^/(obs|rps)/(api/json|obs7)/
+# Apache Roller CVE-2026-129448
+(^|/)roller-services/
+# MONAI Label CVE-2026-133968
+^/datastore/image
+# Atlassian CVE-2026-21589 path-parameter traversal
+^/.*\.\.::
+# Java deployment-descriptor leak
+^/.*(WEB|META)-INF
+# Magento CVE-2026-48356
+^/rest/(default/|all/)?V1/guest-carts
+# Apache Axis CVE-2026-90436
+(^|/)services/(Version|AdminService)$
+# JeecgBoot CVE-2026-126997
+(^|/)jeecg-boot/
+^/airag/flow/run
+# lockfiles
+^/.*\.lock$
+
 # ---- generic admin / installer probes -------------------------------------
 ^/administrator
 ^/ReportServer

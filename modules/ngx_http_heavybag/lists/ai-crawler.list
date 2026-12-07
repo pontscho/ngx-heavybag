@@ -106,3 +106,121 @@ YiyanBot
 # -- 2026-11 live-log mining (2026-06..11) --------------------------
 ChatGLM-Spider
 xAI-SearchBot
+
+# -- 2026-12 upstream sync (ai.robots.txt, crawler-user-agents, Cloudflare bot directory, vendor docs, researched 2026-12-07) -----
+# Skipped: TerraCotta (dictionary word, also the name of a Java product with
+# its own HTTP clients). Narrowed: Devin -> 'Devin/' (published Devin/1.0),
+# RiverBot -> '^RiverBot' (published at UA start; bare would also hit
+# e.g. 'DriverBot'). Google-Agent is not GoogleAgent-URLContext (no hyphen).
+Claude-Agent
+HatchFeed
+GeneralRetrievalBot
+GeneralRetrieval-Fetcher
+SofyaBot
+Sofya-User
+FreeSerpAIBot
+Haiku-SearchBot
+Liner-User
+MiniMaxAgent
+Google-GeminiNotebook
+Google-NotebookLM
+SeltzSitemapFetcher
+^RiverBot
+CogBot
+Linkup-User
+Enivei-User
+KarlaCrawler
+BreezaroBot
+DataEnricher
+FlockWP
+4f\.at/crawler
+# major vendors
+Google-Agent
+GoogleAgent-Mariner
+Gemini-Deep-Research
+meta-externaltest
+Amzn-SearchBot
+Amzn-User
+amazon-kendra
+AmazonBuyForMe
+NovaAct
+GrokAgent
+Keenable-User
+PerplexityUser
+cohere-training-data-crawler
+ApifyWebsiteContentCrawler
+Cloudflare-AI-Search
+Cloudflare-AutoRAG
+# AI search / fetchers / training scrapers
+LinkupBot
+TavilyBot
+ShapBot
+Shap-User
+Channel3Bot
+ZanistaBot
+Aranet-SearchBot
+AzureAI-SearchBot
+iAskBot
+iaskspider
+Anomura
+KendraBot
+LinerBot
+atlassian-bot
+bigsur\.ai
+Poggio-Citations
+linkReader
+Devin/
+KlaviyoAIBot
+QualifiedBot
+Manus-User
+TwinAgent
+Brightbot
+img2dataset
+laion-huggingface-processor
+LAIONDownloader
+imageSpider
+Kangaroo Bot
+KunatoCrawler
+HenkBot
+Thinkbot
+Spawning-AI
+crawl4ai
+Cotoyogi
+ICC-Crawler
+SBIntuitionsBot
+EchoboxBot
+AwarioSmartBot
+magpie-crawler
+netEstate NE Crawler
+ISSCyberRiskCrawler
+semantic-visions
+ExteContextCrawl
+Flyriverbot
+TSM-turingos
+NavuBot
+BorderxBot
+GemmetricBot
+CitibotSiteCrawler
+ChathiveCrawler
+HIFIBot
+AddSearchBot
+aiHitBot
+Andibot
+AgentTimes
+BuddyBot
+Crawlspace
+Datenbank Crawler
+Factset_spyderbot
+FriendlyCrawler
+Google-Firebase
+Google-Gemini-CLI
+Linguee Bot
+MyCentralAIScraperBot
+NagetBot
+Panscient
+Poseidon Research Crawler
+QuillBot
+Sidetrade indexer bot
+VelenPublicWebCrawler
+WARDBot
+WRTNBot

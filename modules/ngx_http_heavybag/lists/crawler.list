@@ -52,3 +52,33 @@ GenomeCrawlerd
 ApcosysBot
 FossickBot
 QlyzeBot
+
+# -- 2026-12 upstream sync (crawler-user-agents, Matomo bots.yml, vendor docs, researched 2026-12-07) -----
+# Narrowed on purpose: no bare 'Yandex' (yandex\.com/bots and ya\.cc/bots cover
+# YandexImages, YandexMetrika etc.), Naver as 'Yeti/', Daum as 'Daum/' and
+# 'Daumoa', iTMS anchored as '^iTMS$', Coc Coc as 'coccoc(bot|/)' (the browser
+# is coc_coc_browser). Google-Safety uses Google's special-crawler ranges.
+Kagibot
+msnbot
+yandex\.com/bots
+ya\.cc/bots
+Google-Safety
+pageburst
+^iTMS$
+ScooterZA
+EnfiladeBot
+Ottabot
+coccoc(bot|/)
+Yeti/
+MojeekBot
+Daum/
+Daumoa
+Linespider
+MagiBot
+Neevabot
+IbouBot
+FreespokeCrawler
+Coveobot
+Dataprovider\.com
+Algolia Crawler
+Funnelback

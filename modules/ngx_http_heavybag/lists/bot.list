@@ -61,3 +61,73 @@ FlowIQ
 radar-monitor
 getdomaindata
 wpbot/
+
+# -- 2026-12 upstream sync (crawler-user-agents, Cloudflare bot directory, vendor docs, researched 2026-12-07) -----
+# None of these is shadowed by scanner-ua/ai-crawler/crawler (GoogleOther and
+# Google-Extended do not match the Google-* fetchers below). NVIDIABOT (NVIDIA
+# PSIRT) is flagged, not blocked, by decision.
+AIReadableBot
+AIManagedAgents-Agent
+Known Agent/
+CookieRocksBot
+EchelonGraphBot
+Anubis-OGTag-Fetcher
+Azure Traffic Manager
+DigitalOcean Uptime Probe
+GoDaddy-UptimeMonitoring
+InstaWP Uptime Monitoring
+ContentSquare Static Resource Scraper
+Datadog/Synthetics
+Datadog Synthetic
+Amazon-Route53-Health-Check
+facebookcatalog
+bytereportBot
+meta-externalads
+BingPreview
+MicrosoftPreview
+AASA-Bot
+NVIDIABOT
+# Google user-triggered fetchers and special-case crawlers
+FeedFetcher-Google
+APIs-Google
+Google-CWS
+AppEngine-Google
+Google-Apps-Script
+Google-Cloud-Tasks
+GoogleImageProxy
+Google-Lens
+GoogleMessages
+Google-Pinpoint
+GoogleProducer
+Google-Read-Aloud
+Google-Site-Verification
+Google Web Preview
+Google-analytics-postbacks
+Google-Calendar-Importer
+GoogleDocs
+Google-Edu
+PlayStore-Google
+Google Favicon
+GoogleAdSenseInfeed
+Google-HotelAdsVerifier
+google-xrawler
+Google-Flights-Search-Spackle
+Google-Trust-Services
+# Certificate / TLS / header / cookie-compliance / site-integrity checkers.
+# Deliberately bot, never scanner-ua: they are legitimate audits. Tokens follow
+# the crawler-user-agents instances.
+letsencrypt\.org
+DigiCert DCV
+^SSL Labs
+testssl\.sh
+Hardenize
+SecurityHeaders
+hstspreload-bot
+Cookiebot
+CookieYesbot
+CookieHub(Scan|Verify| Bot)
+iubenda-radar/
+Sucuri
+Sansec Security Monitor/
+WPSec/
+VaultPress

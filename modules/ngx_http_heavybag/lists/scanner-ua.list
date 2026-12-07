@@ -117,3 +117,93 @@ WebSiphon
 rawgrab
 # typo'd forged Mozilla prefix
 ^Mozlila
+
+# -- 2026-12 upstream sync (OWASP CRS regex-assembly/913100.ra, crawler-user-agents scanner tag) -----
+# CRS deleted rules/scanners-user-agents.data in f9723321 (2026-11-17); the
+# list now lives in regex-assembly/913100.ra. Not added: securityagent and
+# sysscan (too generic for a blocking list); LFImap (already matched by
+# 'fimap'); CRS 'Mozilla/6\.0' / 'Mozlila' (kept as the anchored lines above);
+# 'Mozilla/4\.0 \(Hydra\)' (matched by 'hydra'). CRS 'BFAC' is all hex digits
+# and would match GUIDs in app UAs, so it is bounded by non-hex characters.
+# CloudflareWebScanner skipped: no published UA instance. Certificate / TLS /
+# compliance checkers live in bot.list, never here.
+^UserAgent$
+^user-agent$
+betabot
+bewica-security-scan
+(^|[^0-9a-f-])BFAC([^0-9a-f-]|$)
+commix
+Detectify
+fuzz faster
+whatwaf
+havij
+hexometer
+jbrofuzz
+jorgee
+libwhisker
+morfeus
+Mozilla/5\.g
+netlab360
+nettacker
+sitelockspider
+TsunamiSecurityScanner
+w3af\.org
+webbandit
+webshag
+wfuzz
+whatweb
+wprecon
+feroxbuster
+wapiti
+vega/
+appspider
+ironwasp
+skipfish
+qualysguard
+n-stalker
+cmsmap
+sqlninja
+xsstrike
+xsser
+joomscan
+droopescan
+Ghauri
+zmeu
+WPProbe
+SSTIMap
+tplmap
+DotDotPwn
+shortscan
+Kadimus
+LFISuite
+Mozilla/5\.0 \(compatible; Panoptic
+graphw00f
+graphql-cop
+jSQL
+noseyparker
+TruffleHog
+YesWeHack-Hunter
+TInjA
+Mozilla/5\.0 \(compatible; AppScan;
+# crawler-user-agents entries tagged scanner
+watchTowr
+BitSightBot/
+AliyunSecBot
+asnriskscorer
+air\.ai/scanning
+cypex\.ai/scanning
+WanscannerBot
+Keydrop\.io
+ProbelySPDR/
+TwinWaveScanner
+ReverseEngineeringBot
+NetSystemsResearch
+ltx71
+binlar
+UT-Dorkbot
+KrawlerBot
+DNSScanner
+Artemis; CERT PL
+csirt\.cz
+abuse\.xmco\.fr
+Cloudflare-Radar-Scanner
