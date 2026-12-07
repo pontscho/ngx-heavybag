@@ -323,3 +323,88 @@ phpunit/.{0,40}eval-stdin\.php
 #^/server\.js$
 # DB / server config leak (~200)
 #^/config/(?:database|server)\.js$
+
+# ---- 2026-12 live-log mining: credential harvester (truncated Chrome UA) ----
+# Paths requested by the "Mozilla/5.0 (Windows NT 10.0; Win64; x64)
+# AppleWebKit/537.36" fleet (mostly one cloud ASN) that no pattern above
+# matched. Only secret/credential/config/dump artefacts that a site never
+# serves; generic paths it also probed (/app.js, /index.js, /metrics,
+# /config/*.json, build manifests, framework config .js) are left out on
+# purpose (false-positive risk).
+(^|/)\.continue/config\.json$
+(^|/)\.codeium/
+(^|/)\.windsurf/
+(^|/)\.(windsurfrules|cursorrules)$
+(^|/)\.?mcp\.json$
+(^|/)claude_desktop_config\.json$
+(^|/)\.config/
+(^|/)\.llm/
+(^|/)\.(cache|huggingface)/
+(^|/)oai_config_list(\.json)?$
+(^|/)\.azure/
+(^|/)\.oci/
+(^|/)\.b2_account_info$
+(^|/)passwd-s3fs$
+(^|/)\.mc/config\.json$
+(^|/)\.vault-token$
+(^|/)\.?vault_pass\.txt$
+(^|/)\.(ansible|chef|chalice)/
+(^|/)service-?account[-_]?(key|credentials)\.json$
+(^|/)client_secrets?\.json$
+(^|/)google-api-private-key\.json$
+(^|/)aws[-_.]?(credentials|config)(\.(json|js|ini|txt))?$
+(^|/)(aws/)?s3/credentials$
+(^|/)s3[-_.](credentials\.json|secret)$
+(^|/)terraform\.tfvars(\.json)?$
+(^|/)[^/]*\.pkrvars\.hcl$
+(^|/)oauth-credentials\.json$
+(^|/)stripe([-_](keys|credentials))?\.json$
+(^|/)\.pgpass$
+(^|/)\.my\.cnf$
+(^|/)\.pg_service\.conf$
+(^|/)\.(bash|zsh|sh|mysql|psql|postgresql|sqlite|python|node_repl|irb|pry)_history$
+(^|/)\.dbeaver/
+(^|/)\.(msmtprc|esmtprc|viminfo)$
+(^|/)[._]netrc$
+(^|/)(robomongo|filezilla|recentservers)\.(json|xml)$
+(^|/)ws_ftp\.ini$
+(^|/)\.(ftpconfig|remote-sync\.json|htdeployment)$
+(^|/)(\.config/)?sftp\.json$
+(^|/)\.putty/
+(^|/)[^/]*\.ppk$
+(^|/)authorized_keys$
+(^|/)[^/]*\.sql(\.(gz|zip|bz2|xz))?$
+(^|/)[^/]*\.(sqlite3?|sdb)$
+^/\.?(www|wwwroot|site|website|web|public_html|htdocs|html|backup|backups|files|data|db|database|dump|old|release|app)\.(zip|7z|rar|tar|tar\.gz|tgz)$
+(^|/)\.gem/credentials$
+(^|/)\.m2/settings\.xml$
+(^|/)\.(nuget|buildkite|circleci)/
+(^|/)\.sentryclirc$
+(^|/)\.composer-auth\.json$
+(^|/)(\.secrets?|secrets?\.(json|txt|ts))$
+(^|/)secret_token\.rb$
+(^|/)(\.credentials|credentials\.(csv|ts|xml))$
+(^|/)wg[0-9]+\.conf$
+(^|/)[^/]*\.ovpn$
+(^|/)(\.bzr|_darcs)/
+(^|/)CVS/(Root|Entries|Repository)$
+^/(elmah|trace|glimpse)\.axd$
+(^|/)app/etc/local\.xml
+^/_ignition/
+^/__clockwork
+^/_debugbar
+(^|/)_profiler/
+(^|/)(error|errors|access|debug|development|production|npm-debug|yarn-error|firebase-debug)\.log$
+^/error_log$
+(^|/)etc/dovecot/
+^/opt/mailcow-dockerized/
+^/api/v1/namespaces/[^/]+/secrets
+(^|/)ovh-backups\.json$
+^/(jenkinsfile|vagrantfile)$
+^/(grafana\.ini|rabbitmq\.conf|redis\.conf|haproxy\.cfg|php-fpm\.conf|lighttpd\.conf|uwsgi\.ini|gunicorn\.conf\.py|icecast\.xml|ventrilo_srv\.ini|wp_mail_smtp\.ini|cpanel\.config)$
+(^|/)(local_settings|settings_local|secrets)\.py$
+(^|/)database_credentials\.inc$
+^/(ansible\.cfg|inventory\.ini|hosts\.ini)$
+(^|/)_notes/dwsync\.xml$
+(^|/)_\.env
+^/env\.(backup|sh)$
