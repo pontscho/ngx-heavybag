@@ -275,12 +275,15 @@ they check expected verdicts against the current DB and SKIP if it drifted.
 
 `modules/ngx_http_heavybag/tools/regen-ja4-list.py <in.csv> [<in2.csv> …] <out>`
 builds `ja4.list` from the Niicolaa/ja4db-export `ja4_fingerprint.csv` and the
-FoxIO `ja4plus-mapping.csv` (both fetched by hand; URLs in the script header).
-It keeps only well-formed keys, derives the family from the application/library
-label with a UA fallback, and drops keys claimed by more than one family. It
-writes straight onto `<out>`, so point it at a temporary path and rename. The
-upstream export has been frozen since 2026-05-15, so a re-run reproduces the
-current 982-entry table.
+FoxIO `ja4plus-mapping.csv` (both fetched by hand; URLs in the script header),
+plus the committed `modules/ngx_http_heavybag/tools/ja4-curated.csv`
+(hand-measured fingerprints of browser releases newer than the export, FoxIO
+column format, source URL in `Notes`). It keeps only well-formed keys, derives
+the family from the application/library label with a UA fallback, and drops
+keys claimed by more than one family. It writes straight onto `<out>`, so point
+it at a temporary path and rename. The upstream export has been frozen since
+2026-05-15, so a re-run with all three inputs reproduces the current
+987-entry table.
 
 ## Verified-crawler list regeneration
 

@@ -15,8 +15,9 @@
 # GENERATED -- do not hand-edit. Built by tools/regen-ja4-list.py from ja4db
 # CSV exports (Niicolaa/ja4db-export, a mirror of ja4db.com that is FROZEN since
 # 2026-05-15 -- JA4DB is no longer open source, so no fresher public export
-# exists -- + the official FoxIO-LLC/ja4 ja4plus-mapping.csv; ja4db.com itself
-# is unreachable from the build host). See that script's header for the
+# exists -- + the official FoxIO-LLC/ja4 ja4plus-mapping.csv + the committed
+# tools/ja4-curated.csv of hand-measured newer browser releases; ja4db.com
+# itself is unreachable from the build host). See that script's header for the
 # refresh procedure.
 # Family mapping: the curated application/library label when present, else the
 # observed user_agent_string (engine family only) -> tool/bot/chromium/firefox/
@@ -29,6 +30,7 @@
 # ---------------------------------------------------------------------------
 
 q13d0312h3_55b375c5d22e_06cda9e17597 chromium
+q13d0312h3_55b375c5d22e_178839b6cec1 chromium
 q13i0311h3_55b375c5d22e_06cda9e17597 chromium
 t12d000600_91ec122131b4_e28d05d9ca73 chromium
 t12d0007h1_33dac7124f29_4a5fcc8158d4 chromium
@@ -495,6 +497,7 @@ t13d1516h2_8daaf6152771_0e91ddefd58d firefox
 t13d1516h2_8daaf6152771_1a63afa7c478 chromium
 t13d1516h2_8daaf6152771_3110f8453c7c chromium
 t13d1516h2_8daaf6152771_5713ffdeb7a1 firefox
+t13d1516h2_8daaf6152771_806a8c22fdea chromium
 t13d1516h2_8daaf6152771_9a55b862dad6 chromium
 t13d1516h2_8daaf6152771_a66db7f775f8 chromium
 t13d1516h2_8daaf6152771_bd8756fc6073 chromium
@@ -515,12 +518,14 @@ t13d1517h2_8daaf6152771_3cbfd9057e0d firefox
 t13d1517h2_8daaf6152771_68c5a8c2958d firefox
 t13d1517h2_8daaf6152771_b0da82dd1658 chromium
 t13d1517h2_8daaf6152771_b6f405a00624 chromium
+t13d1517h2_8daaf6152771_cb7bf5808d99 chromium
 t13d1517h2_8daaf6152771_dcad5a053991 chromium
 t13d1517h2_8daaf6152771_e903c750b005 chromium
 t13d1517h2_8daaf6152771_f0fc7018f8e8 firefox
 t13d1517h2_8daaf6152771_fca9c764716e chromium
 t13d1517ht_8daaf6152771_b1ff8ab2d16f chromium
 t13d1518h2_8daaf6152771_072cf4bea939 chromium
+t13d1518h2_8daaf6152771_4980c97edce0 chromium
 t13d1611h2_86a278354501_86ae21f8795b firefox
 t13d1612h2_bfa624ef8ac3_0ce969951628 chromium
 t13d1612h2_bfa624ef8ac3_8833813ad988 chromium
@@ -700,6 +705,7 @@ t13d2011ht_a8347f2c98c8_dc0a7517b8d3 safari
 t13d2012h2_314f1408a5a6_ab7e3b40a677 firefox
 t13d2012h2_314f1408a5a6_e5728521abd4 chromium
 t13d2013h2_2b729b4bf6f3_e24568c0d440 chromium
+t13d2013h2_a09f3c656075_7f0f34a4126d safari
 t13d2013ht_2b729b4bf6f3_e24568c0d440 tool
 t13d2014h2_a09f3c656075_14788d8d241b safari
 t13d2016h2_c55ce1e16a28_02713d6af862 chromium

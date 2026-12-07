@@ -1,0 +1,6 @@
+Application,Library,Device,OS,ja4,ja4s,ja4h,ja4x,ja4t,ja4tscan,Notes
+Chrome 150 Browser,,,,t13d1516h2_8daaf6152771_806a8c22fdea,,,,,,"Chrome 150 with ML-DSA sigalgs; measured. Source: https://www.clearcotelabs.com/chrome-releases/153 https://httpcloak.dev/reference/presets"
+Chrome 152-158 Browser,,,,t13d1517h2_8daaf6152771_cb7bf5808d99,,,,,,"Chrome 152-158 with trust_anchors ext; measured. Source: https://www.clearcotelabs.com/chrome-releases/156 https://httpcloak.dev/reference/presets"
+Chrome 156 Browser,,,,t13d1518h2_8daaf6152771_4980c97edce0,,,,,,"Chrome 156 field-trial ext 4832; measured. Source: https://www.clearcotelabs.com/chrome-releases/156"
+Chrome 156 Browser,,,,q13d0312h3_55b375c5d22e_178839b6cec1,,,,,,"Chrome 156 QUIC; measured. Source: https://github.com/TrustTunnel/TrustTunnelClient/issues/101"
+Safari 26 iOS,,,,t13d2013h2_a09f3c656075_7f0f34a4126d,,,,,,"Safari 26 on iOS; measured. Source: https://httpcloak.dev/reference/presets"

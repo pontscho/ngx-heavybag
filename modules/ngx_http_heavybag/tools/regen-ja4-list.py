@@ -18,13 +18,18 @@ Data sources (both reachable on raw.githubusercontent.com):
        https://raw.githubusercontent.com/Niicolaa/ja4db-export/main/csv/ja4_fingerprint.csv
   2. FoxIO-LLC/ja4 -- the official curated reference mapping (client `ja4` col):
        https://raw.githubusercontent.com/FoxIO-LLC/ja4/main/ja4plus-mapping.csv
+  3. tools/ja4-curated.csv (committed) -- hand-measured fingerprints of browser
+     releases newer than the frozen export, in the FoxIO column format (the
+     Application label picks the family; Notes carries the source URL). Its
+     rows go through the same conflict rule as the other inputs.
 
 Refresh procedure:
     curl -fsSL <url 1> -o /tmp/ja4_fingerprint.csv
     curl -fsSL <url 2> -o /tmp/ja4plus-mapping.csv
     python3 modules/ngx_http_heavybag/tools/regen-ja4-list.py \
         /tmp/ja4_fingerprint.csv /tmp/ja4plus-mapping.csv \
-        modules/ngx_http_heavybag/lists/ja4.list
+        modules/ngx_http_heavybag/tools/ja4-curated.csv /tmp/ja4.list.new
+    mv /tmp/ja4.list.new modules/ngx_http_heavybag/lists/ja4.list
 
 Conflict resolution: a JA4 seen with >1 distinct family (or 0 recognizable
 ones) is OMITTED -> absent at lookup == HEAVYBAG_TLSFAM_UNKNOWN, so an ambiguous
@@ -139,8 +144,9 @@ HEADER = """\
 # GENERATED -- do not hand-edit. Built by tools/regen-ja4-list.py from ja4db
 # CSV exports (Niicolaa/ja4db-export, a mirror of ja4db.com that is FROZEN since
 # 2026-05-15 -- JA4DB is no longer open source, so no fresher public export
-# exists -- + the official FoxIO-LLC/ja4 ja4plus-mapping.csv; ja4db.com itself
-# is unreachable from the build host). See that script's header for the
+# exists -- + the official FoxIO-LLC/ja4 ja4plus-mapping.csv + the committed
+# tools/ja4-curated.csv of hand-measured newer browser releases; ja4db.com
+# itself is unreachable from the build host). See that script's header for the
 # refresh procedure.
 # Family mapping: the curated application/library label when present, else the
 # observed user_agent_string (engine family only) -> tool/bot/chromium/firefox/
