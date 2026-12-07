@@ -81,7 +81,8 @@ ngx_str_t  ngx_http_heavybag_reason_str[HEAVYBAG_REASON_MAX] = {
     ngx_string("referer"),
     ngx_string("fake_bot"),
     ngx_string("rate_limit"),
-    ngx_string("spoof")
+    ngx_string("spoof"),
+    ngx_string("verified_bot")
 };
 
 
@@ -119,6 +120,10 @@ static char *ngx_http_heavybag_set_scanner_list(ngx_conf_t *cf, ngx_command_t *c
 static char *ngx_http_heavybag_set_ua_list(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_heavybag_set_verified_bot(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_http_heavybag_set_verified_bot_rdns(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
+static char *ngx_http_heavybag_set_rdns_cache(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_heavybag_set_ja4_list(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
@@ -211,6 +216,37 @@ static ngx_command_t  ngx_http_heavybag_commands[] = {
       ngx_conf_set_flag_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_heavybag_loc_conf_t, fake_bot_block),
+      NULL },
+
+    /* waf_geo_whitelist_verified_bot on|off: let a crawler / ai_crawler whose
+     * client IP is inside its class's waf_verified_bot CIDR list pass a
+     * waf_geo_whitelist miss (HTTP only). Lifts that one verdict; flags / ASN /
+     * flag_cc / blocklist and every later stage still apply. */
+    { ngx_string("waf_geo_whitelist_verified_bot"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_heavybag_loc_conf_t, geo_whitelist_verified_bot),
+      NULL },
+
+    /* waf_verified_bot_rdns <crawler|ai_crawler> <suffix>...: forward-confirmed
+     * reverse DNS fallback for the geo-whitelist lift above, for crawlers that
+     * publish no IP list. Asynchronous (nginx core resolver); needs
+     * waf_rdns_cache in http{} and a `resolver` for the location. */
+    { ngx_string("waf_verified_bot_rdns"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_2MORE,
+      ngx_http_heavybag_set_verified_bot_rdns,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      0,
+      NULL },
+
+    /* waf_rdns_cache zone=<size> [valid=<time>] [invalid=<time>]: the shared
+     * FCrDNS result cache (http{} only), keyed by client address. */
+    { ngx_string("waf_rdns_cache"),
+      NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE123,
+      ngx_http_heavybag_set_rdns_cache,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      0,
       NULL },
 
     /* waf_spoof_block on|off: block (403) a request whose UA<->TLS (JA4)
@@ -965,6 +1001,1180 @@ ngx_http_heavybag_sig_cookie_lookup(ngx_http_request_t *r, ngx_regex_t **re_buck
 
 
 /*
+ * ---------------------------------------------------------------------------
+ * Forward-confirmed reverse DNS (waf_verified_bot_rdns + waf_rdns_cache)
+ *
+ * FCrDNS for a client IP claiming a verifiable crawler class whose CIDR check
+ * failed: PTR(ip) -> hostname; hostname must end in one of the class's
+ * suffixes on a label boundary; A/AAAA(hostname) must contain the exact ip.
+ * Runs on the nginx core resolver (clcf->resolver), never blocking the worker:
+ * on a cache miss the PREACCESS handler starts the PTR lookup and returns
+ * NGX_AGAIN (limit_req-delay style suspend), the resolver handlers chain the
+ * forward lookup, write the shared cache and resume the phase engine. Any
+ * failure / timeout / missing answer leaves the geo verdict standing.
+ *
+ * The cache is keyed by address only and stores the hostname with the
+ * outcome, so the suffix policy -- which may differ per location / class --
+ * is applied when the entry is READ:
+ *   CONFIRMED    forward lookup contained the ip; verified iff the stored
+ *                hostname matches the asking class's suffixes.
+ *   UNCONFIRMED  PTR hostname matched none of the suffixes of the class that
+ *                asked, so the forward step was skipped. Negative -- unless a
+ *                class whose suffixes DO match asks later: then it is a miss
+ *                and the lookup re-runs (and rewrites the entry).
+ *   NEGATIVE     NXDOMAIN / invalid hostname / forward mismatch: negative for
+ *                every class (the hostname is not confirmed).
+ *   ERROR        timeout / SERVFAIL / resolver failure: negative, short TTL.
+ * ---------------------------------------------------------------------------
+ */
+
+#define HEAVYBAG_RDNS_ERROR_TTL     60    /* s: errors / timeouts             */
+#define HEAVYBAG_RDNS_MAX_PENDING   256   /* per-worker concurrent lookups    */
+#define HEAVYBAG_RDNS_HOST_MAX      253   /* longest valid DNS name           */
+#define HEAVYBAG_RDNS_EVICT_MAX     16    /* CONFIRMED evictions per insert   */
+#define HEAVYBAG_RDNS_EVICT_SCAN    32    /* LRU-tail nodes scanned per pass  */
+
+#define HEAVYBAG_RDNS_CONFIRMED     1
+#define HEAVYBAG_RDNS_UNCONFIRMED   2
+#define HEAVYBAG_RDNS_NEGATIVE      3
+#define HEAVYBAG_RDNS_ERROR         4
+
+
+typedef struct {
+    ngx_rbtree_t       rbtree;
+    ngx_rbtree_node_t  sentinel;
+    ngx_queue_t        queue;           /* LRU: head = most recently used     */
+} ngx_http_heavybag_rdns_sh_t;
+
+
+typedef struct {
+    ngx_http_heavybag_rdns_sh_t  *sh;
+    ngx_slab_pool_t              *shpool;
+    time_t                        valid;    /* CONFIRMED TTL (s)              */
+    time_t                        invalid;  /* UNCONFIRMED / NEGATIVE TTL (s) */
+} ngx_http_heavybag_rdns_cache_t;
+
+
+typedef struct {
+    ngx_rbtree_node_t  node;            /* key = crc32(family, addr)          */
+    ngx_queue_t        queue;
+    time_t             expire;
+    u_char             family;          /* 4 / 6                              */
+    u_char             status;          /* HEAVYBAG_RDNS_*                    */
+    u_short            hlen;
+    u_char             addr[16];
+    u_char             host[1];         /* hlen bytes, lower-case             */
+} ngx_http_heavybag_rdns_node_t;
+
+
+/*
+ * One FCrDNS lookup (PTR, then the forward A/AAAA), allocated from the
+ * request pool and owned by it -- never by the module ctx. Every resolver ctx
+ * started for it carries the job as rctx->data, and the job's pool cleanup
+ * cancels whichever resolver ctx is still outstanding (exactly once: every
+ * path that ends a resolver ctx clears job->rctx first) and gives back the
+ * pending-cap slot (exactly once, via job->inflight).
+ *
+ * The request may outlive the module ctx that started the lookup: an
+ * internal redirect (error_page, post_action after a client abort, ...)
+ * zeroes r->ctx and re-runs the phases elsewhere. A resolver handler
+ * therefore only acts on the request when ngx_http_heavybag_rdns_owned()
+ * says the job is still the one that request is parked on; otherwise it just
+ * releases the job's resources.
+ */
+typedef struct ngx_http_heavybag_rdns_job_s {
+    ngx_http_request_t        *r;
+    ngx_http_heavybag_ctx_t   *ctx;       /* the ctx that started the lookup  */
+    ngx_resolver_ctx_t        *rctx;      /* outstanding resolver ctx or NULL */
+    ngx_msec_t                 deadline;  /* start + resolver_timeout         */
+    ngx_uint_t                 class;     /* UA class being verified          */
+    ngx_sockaddr_t             sa;        /* client addr (normalized)         */
+    socklen_t                  socklen;
+    ngx_str_t                  host;      /* PTR name, lower-case             */
+    unsigned                   rctx_addr:1; /* rctx is the PTR (addr) lookup  */
+    unsigned                   sync:1;    /* inside ngx_resolve_addr/name     */
+    unsigned                   inflight:1; /* holds a pending-cap slot        */
+} ngx_http_heavybag_rdns_job_t;
+
+
+/* per-worker count of lookups in flight (bounded by HEAVYBAG_RDNS_MAX_PENDING) */
+static ngx_uint_t  ngx_http_heavybag_rdns_pending;
+
+
+static void ngx_http_heavybag_rdns_ptr_handler(ngx_resolver_ctx_t *rctx);
+static void ngx_http_heavybag_rdns_name_handler(ngx_resolver_ctx_t *rctx);
+
+
+/*
+ * stat-zone pointer for the rdns operation counters: NULL when there is no
+ * zone, and NULL on an internal-redirect hop (r->internal) -- the same
+ * once-per-client-request gate as every other http_* counter (the PREACCESS
+ * sh resolution). The lookup / cache work itself still runs on the hop.
+ */
+static ngx_http_heavybag_stat_shm_t *
+ngx_http_heavybag_rdns_stat(ngx_http_request_t *r)
+{
+    ngx_http_heavybag_main_conf_t  *wmcf;
+
+    if (r->internal) {
+        return NULL;
+    }
+
+    wmcf = ngx_http_get_module_main_conf(r, ngx_http_heavybag_module);
+
+    return (wmcf->stat_zone != NULL) ? wmcf->stat_zone->data : NULL;
+}
+
+
+/*
+ * Copy the canonical client address into dst (port zeroed), mapping an
+ * IPv4-mapped IPv6 address to plain IPv4 so the PTR query, the forward
+ * comparison and the cache key all see one form. AF_UNIX etc. -> DECLINED.
+ * (The CIDR-based verification paths need no copy: ngx_cidr_match folds
+ * ::ffff:a.b.c.d to AF_INET itself.)
+ */
+static ngx_int_t
+ngx_http_heavybag_rdns_set_addr(ngx_sockaddr_t *dst, socklen_t *socklen,
+    struct sockaddr *sa)
+{
+#if (NGX_HAVE_INET6)
+    struct sockaddr_in6  *sin6;
+#endif
+
+    ngx_memzero(dst, sizeof(ngx_sockaddr_t));
+
+    switch (sa->sa_family) {
+
+    case AF_INET:
+        dst->sockaddr_in.sin_family = AF_INET;
+        dst->sockaddr_in.sin_addr = ((struct sockaddr_in *) sa)->sin_addr;
+        *socklen = sizeof(struct sockaddr_in);
+        return NGX_OK;
+
+#if (NGX_HAVE_INET6)
+    case AF_INET6:
+        sin6 = (struct sockaddr_in6 *) sa;
+
+        if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+            dst->sockaddr_in.sin_family = AF_INET;
+            ngx_memcpy(&dst->sockaddr_in.sin_addr,
+                       &sin6->sin6_addr.s6_addr[12], 4);
+            *socklen = sizeof(struct sockaddr_in);
+            return NGX_OK;
+        }
+
+        dst->sockaddr_in6.sin6_family = AF_INET6;
+        dst->sockaddr_in6.sin6_addr = sin6->sin6_addr;
+        *socklen = sizeof(struct sockaddr_in6);
+        return NGX_OK;
+#endif
+
+    default:
+        return NGX_DECLINED;
+    }
+}
+
+
+/* cache key of a normalized address: family byte + 16 address bytes */
+static uint32_t
+ngx_http_heavybag_rdns_key(ngx_sockaddr_t *sa, u_char *family, u_char addr[16])
+{
+    u_char  buf[17];
+
+    ngx_memzero(addr, 16);
+
+#if (NGX_HAVE_INET6)
+    if (sa->sockaddr.sa_family == AF_INET6) {
+        *family = 6;
+        ngx_memcpy(addr, &sa->sockaddr_in6.sin6_addr, 16);
+
+    } else
+#endif
+    {
+        *family = 4;
+        ngx_memcpy(addr, &sa->sockaddr_in.sin_addr, 4);
+    }
+
+    buf[0] = *family;
+    ngx_memcpy(&buf[1], addr, 16);
+
+    return ngx_crc32_short(buf, sizeof(buf));
+}
+
+
+static ngx_int_t
+ngx_http_heavybag_rdns_cmp(u_char family, u_char *addr,
+    ngx_http_heavybag_rdns_node_t *n)
+{
+    if (family != n->family) {
+        return (ngx_int_t) family - (ngx_int_t) n->family;
+    }
+
+    return ngx_memcmp(addr, n->addr, 16);
+}
+
+
+static void
+ngx_http_heavybag_rdns_rbtree_insert(ngx_rbtree_node_t *temp,
+    ngx_rbtree_node_t *node, ngx_rbtree_node_t *sentinel)
+{
+    ngx_rbtree_node_t              **p;
+    ngx_http_heavybag_rdns_node_t   *n, *t;
+
+    for ( ;; ) {
+
+        if (node->key < temp->key) {
+            p = &temp->left;
+
+        } else if (node->key > temp->key) {
+            p = &temp->right;
+
+        } else {
+            n = (ngx_http_heavybag_rdns_node_t *) node;
+            t = (ngx_http_heavybag_rdns_node_t *) temp;
+
+            p = (ngx_http_heavybag_rdns_cmp(n->family, n->addr, t) < 0)
+                ? &temp->left : &temp->right;
+        }
+
+        if (*p == sentinel) {
+            break;
+        }
+
+        temp = *p;
+    }
+
+    *p = node;
+    node->parent = temp;
+    node->left = sentinel;
+    node->right = sentinel;
+    ngx_rbt_red(node);
+}
+
+
+static ngx_http_heavybag_rdns_node_t *
+ngx_http_heavybag_rdns_lookup_locked(ngx_http_heavybag_rdns_sh_t *sh,
+    uint32_t hash, u_char family, u_char *addr)
+{
+    ngx_int_t                       rc;
+    ngx_rbtree_node_t              *node, *sentinel;
+    ngx_http_heavybag_rdns_node_t  *n;
+
+    node = sh->rbtree.root;
+    sentinel = sh->rbtree.sentinel;
+
+    while (node != sentinel) {
+
+        if (hash < node->key) {
+            node = node->left;
+            continue;
+        }
+
+        if (hash > node->key) {
+            node = node->right;
+            continue;
+        }
+
+        n = (ngx_http_heavybag_rdns_node_t *) node;
+
+        rc = ngx_http_heavybag_rdns_cmp(family, addr, n);
+        if (rc == 0) {
+            return n;
+        }
+
+        node = (rc < 0) ? node->left : node->right;
+    }
+
+    return NULL;
+}
+
+
+static void
+ngx_http_heavybag_rdns_delete_locked(ngx_http_heavybag_rdns_cache_t *cache,
+    ngx_http_heavybag_rdns_node_t *n)
+{
+    ngx_queue_remove(&n->queue);
+    ngx_rbtree_delete(&cache->sh->rbtree, &n->node);
+    ngx_slab_free_locked(cache->shpool, n);
+}
+
+
+/*
+ * Cache read. Returns the entry status (and copies its hostname into pool
+ * memory) or 0 on a miss / expired entry. A hit is moved to the LRU head.
+ * A hostname copy failure leaves host empty, which never matches a suffix:
+ * fail closed.
+ */
+static ngx_uint_t
+ngx_http_heavybag_rdns_cache_get(ngx_http_heavybag_rdns_cache_t *cache,
+    ngx_sockaddr_t *sa, ngx_pool_t *pool, ngx_str_t *host)
+{
+    u_char                          family, addr[16];
+    uint32_t                        hash;
+    ngx_uint_t                      status;
+    ngx_http_heavybag_rdns_node_t  *n;
+
+    hash = ngx_http_heavybag_rdns_key(sa, &family, addr);
+
+    host->len = 0;
+    host->data = NULL;
+
+    ngx_shmtx_lock(&cache->shpool->mutex);
+
+    n = ngx_http_heavybag_rdns_lookup_locked(cache->sh, hash, family, addr);
+
+    if (n == NULL || n->expire < ngx_time()) {
+        ngx_shmtx_unlock(&cache->shpool->mutex);
+        return 0;
+    }
+
+    ngx_queue_remove(&n->queue);
+    ngx_queue_insert_head(&cache->sh->queue, &n->queue);
+
+    status = n->status;
+
+    if (n->hlen) {
+        host->data = ngx_pnalloc(pool, n->hlen);
+        if (host->data != NULL) {
+            ngx_memcpy(host->data, n->host, n->hlen);
+            host->len = n->hlen;
+        }
+    }
+
+    ngx_shmtx_unlock(&cache->shpool->mutex);
+
+    return status;
+}
+
+
+/*
+ * The slab is full: make room for one node of `size` bytes. Bounded passes
+ * over the LRU tail (at most HEAVYBAG_RDNS_EVICT_SCAN nodes each), trying
+ * the allocation again after every eviction:
+ *   1. expired entries;
+ *   2. unexpired entries that are not CONFIRMED (negative / error /
+ *      unconfirmed -- cheap for anyone to mint by rotating source addresses);
+ *   3. only when the entry being inserted is itself CONFIRMED: up to
+ *      HEAVYBAG_RDNS_EVICT_MAX unexpired CONFIRMED entries from the tail.
+ * So a flood of never-confirming addresses can only displace its own kind,
+ * never a genuine crawler's verdict; if the scanned tail holds nothing
+ * evictable the insert fails (address left uncached -- re-resolved later).
+ */
+static ngx_http_heavybag_rdns_node_t *
+ngx_http_heavybag_rdns_evict_locked(ngx_http_heavybag_rdns_cache_t *cache,
+    size_t size, time_t now, ngx_uint_t confirmed)
+{
+    ngx_uint_t                      pass, i, evicted;
+    ngx_queue_t                    *q, *prev, *sentinel;
+    ngx_http_heavybag_rdns_node_t  *n, *p;
+
+    sentinel = ngx_queue_sentinel(&cache->sh->queue);
+    evicted = 0;
+
+    for (pass = 0; pass < (confirmed ? 3 : 2); pass++) {
+
+        q = ngx_queue_last(&cache->sh->queue);
+
+        for (i = 0; i < HEAVYBAG_RDNS_EVICT_SCAN && q != sentinel; i++) {
+
+            prev = ngx_queue_prev(q);
+            n = ngx_queue_data(q, ngx_http_heavybag_rdns_node_t, queue);
+            q = prev;
+
+            if (pass == 0 && n->expire >= now) {
+                continue;
+            }
+
+            if (pass == 1 && n->status == HEAVYBAG_RDNS_CONFIRMED) {
+                continue;
+            }
+
+            if (pass == 2 && evicted++ >= HEAVYBAG_RDNS_EVICT_MAX) {
+                break;
+            }
+
+            ngx_http_heavybag_rdns_delete_locked(cache, n);
+
+            p = ngx_slab_alloc_locked(cache->shpool, size);
+            if (p != NULL) {
+                return p;
+            }
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * Cache write (replace). Opportunistically drops up to two expired LRU-tail
+ * entries; when the slab is full, ngx_http_heavybag_rdns_evict_locked makes
+ * room without letting non-CONFIRMED entries displace CONFIRMED ones. A
+ * failed insert just leaves the address uncached -- the next request
+ * re-resolves; never fatal.
+ */
+static void
+ngx_http_heavybag_rdns_cache_put(ngx_http_heavybag_rdns_cache_t *cache,
+    ngx_sockaddr_t *sa, ngx_str_t *host, ngx_uint_t status)
+{
+    u_char                          family, addr[16];
+    size_t                          size;
+    time_t                          ttl, now;
+    uint32_t                        hash;
+    ngx_uint_t                      i;
+    ngx_queue_t                    *q;
+    ngx_http_heavybag_rdns_node_t  *n;
+
+    switch (status) {
+    case HEAVYBAG_RDNS_CONFIRMED:
+        ttl = cache->valid;
+        break;
+    case HEAVYBAG_RDNS_ERROR:
+        ttl = HEAVYBAG_RDNS_ERROR_TTL;
+        break;
+    default:
+        ttl = cache->invalid;
+        break;
+    }
+
+    if (ttl == 0) {
+        return;   /* valid=0 / invalid=0: that outcome is not cached */
+    }
+
+    hash = ngx_http_heavybag_rdns_key(sa, &family, addr);
+    now = ngx_time();
+    size = offsetof(ngx_http_heavybag_rdns_node_t, host) + host->len;
+
+    ngx_shmtx_lock(&cache->shpool->mutex);
+
+    n = ngx_http_heavybag_rdns_lookup_locked(cache->sh, hash, family, addr);
+    if (n != NULL) {
+        ngx_http_heavybag_rdns_delete_locked(cache, n);
+    }
+
+    for (i = 0; i < 2 && !ngx_queue_empty(&cache->sh->queue); i++) {
+        q = ngx_queue_last(&cache->sh->queue);
+        n = ngx_queue_data(q, ngx_http_heavybag_rdns_node_t, queue);
+
+        if (n->expire >= now) {
+            break;
+        }
+
+        ngx_http_heavybag_rdns_delete_locked(cache, n);
+    }
+
+    n = ngx_slab_alloc_locked(cache->shpool, size);
+
+    if (n == NULL) {
+        n = ngx_http_heavybag_rdns_evict_locked(cache, size, now,
+                                                status == HEAVYBAG_RDNS_CONFIRMED);
+    }
+
+    if (n == NULL) {
+        ngx_shmtx_unlock(&cache->shpool->mutex);
+        return;
+    }
+
+    n->node.key = hash;
+    n->expire = now + ttl;
+    n->family = family;
+    n->status = (u_char) status;
+    n->hlen = (u_short) host->len;
+    ngx_memcpy(n->addr, addr, 16);
+    if (host->len) {
+        ngx_memcpy(n->host, host->data, host->len);
+    }
+
+    ngx_rbtree_insert(&cache->sh->rbtree, &n->node);
+    ngx_queue_insert_head(&cache->sh->queue, &n->queue);
+
+    ngx_shmtx_unlock(&cache->shpool->mutex);
+}
+
+
+/*
+ * waf_rdns_cache zone init (limit_req pattern): reuse the previous cycle's
+ * tree on reload, re-attach on shm.exists, else allocate a fresh one.
+ */
+static ngx_int_t
+ngx_http_heavybag_rdns_init_zone(ngx_shm_zone_t *shm_zone, void *data)
+{
+    size_t                           len;
+    ngx_http_heavybag_rdns_cache_t  *ocache = data;
+    ngx_http_heavybag_rdns_cache_t  *cache;
+
+    cache = shm_zone->data;
+
+    if (ocache != NULL) {
+        cache->sh = ocache->sh;
+        cache->shpool = ocache->shpool;
+        return NGX_OK;
+    }
+
+    cache->shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
+
+    if (shm_zone->shm.exists) {
+        cache->sh = cache->shpool->data;
+        return NGX_OK;
+    }
+
+    cache->sh = ngx_slab_alloc(cache->shpool, sizeof(ngx_http_heavybag_rdns_sh_t));
+    if (cache->sh == NULL) {
+        return NGX_ERROR;
+    }
+
+    cache->shpool->data = cache->sh;
+
+    ngx_rbtree_init(&cache->sh->rbtree, &cache->sh->sentinel,
+                    ngx_http_heavybag_rdns_rbtree_insert);
+    ngx_queue_init(&cache->sh->queue);
+
+    len = sizeof(" in waf_rdns_cache zone \"\"") + shm_zone->shm.name.len;
+
+    cache->shpool->log_ctx = ngx_slab_alloc(cache->shpool, len);
+    if (cache->shpool->log_ctx == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_sprintf(cache->shpool->log_ctx, " in waf_rdns_cache zone \"%V\"%Z",
+                &shm_zone->shm.name);
+
+    /* a full slab is expected and handled by LRU eviction: no log noise */
+    cache->shpool->log_nomem = 0;
+
+    return NGX_OK;
+}
+
+
+/*
+ * Does host end in one of the suffixes on a label boundary? host and the
+ * suffixes are both lower-case without a leading / trailing dot, so
+ * "googlebot.com" matches googlebot.com and *.googlebot.com but not
+ * evil-googlebot.com.
+ */
+static ngx_uint_t
+ngx_http_heavybag_rdns_suffix_match(ngx_array_t *suffixes, ngx_str_t *host)
+{
+    size_t      off;
+    ngx_str_t  *s;
+    ngx_uint_t  i;
+
+    if (suffixes == NULL || host->len == 0) {
+        return 0;
+    }
+
+    s = suffixes->elts;
+
+    for (i = 0; i < suffixes->nelts; i++) {
+
+        if (host->len < s[i].len) {
+            continue;
+        }
+
+        off = host->len - s[i].len;
+
+        if (off != 0 && host->data[off - 1] != '.') {
+            continue;
+        }
+
+        if (ngx_memcmp(host->data + off, s[i].data, s[i].len) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * Normalize the PTR answer into job->host (request pool): lower-case,
+ * trailing dot(s) stripped. A name with a byte outside [a-z0-9._-], an empty
+ * label or an over-long name is rejected (host left empty -> NEGATIVE): it
+ * cannot be a crawler hostname, and it never reaches a log line raw.
+ */
+static void
+ngx_http_heavybag_rdns_host_set(ngx_http_heavybag_rdns_job_t *job,
+    ngx_str_t *name)
+{
+    u_char  *p, c;
+    size_t   len, i;
+
+    job->host.len = 0;
+
+    len = name->len;
+    while (len > 0 && name->data[len - 1] == '.') {
+        len--;
+    }
+
+    if (len == 0 || len > HEAVYBAG_RDNS_HOST_MAX || name->data[0] == '.') {
+        return;
+    }
+
+    p = ngx_pnalloc(job->r->pool, len);
+    if (p == NULL) {
+        return;
+    }
+
+    for (i = 0; i < len; i++) {
+        c = ngx_tolower(name->data[i]);
+
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+              || c == '-' || c == '_' || c == '.')
+            || (c == '.' && p[i - 1] == '.'))
+        {
+            return;
+        }
+
+        p[i] = c;
+    }
+
+    job->host.data = p;
+    job->host.len = len;
+}
+
+
+/* give back the job's pending-cap slot (idempotent) */
+static void
+ngx_http_heavybag_rdns_release(ngx_http_heavybag_rdns_job_t *job)
+{
+    if (job->inflight) {
+        ngx_http_heavybag_rdns_pending--;
+        job->inflight = 0;
+    }
+}
+
+
+/*
+ * Cancel the job's outstanding resolver ctx, if any, and release its slot.
+ * Idempotent: job->rctx is cleared before anything else can run, and every
+ * other path that ends a resolver ctx (the handlers, a failed
+ * ngx_resolve_addr/name) clears it as well, so no resolver ctx is ever
+ * passed to ngx_resolve_*_done twice.
+ */
+static void
+ngx_http_heavybag_rdns_cancel(ngx_http_heavybag_rdns_job_t *job)
+{
+    ngx_resolver_ctx_t  *rctx;
+
+    rctx = job->rctx;
+
+    if (rctx != NULL) {
+        job->rctx = NULL;
+
+        if (job->rctx_addr) {
+            ngx_resolve_addr_done(rctx);
+
+        } else {
+            ngx_resolve_name_done(rctx);
+        }
+    }
+
+    ngx_http_heavybag_rdns_release(job);
+}
+
+
+/*
+ * The write handler of a request parked on an FCrDNS lookup: does nothing
+ * (like ngx_http_request_empty_handler), but being OUR function it marks the
+ * request as still suspended by this module -- see ngx_http_heavybag_rdns_owned.
+ */
+static void
+ngx_http_heavybag_rdns_parked(ngx_http_request_t *r)
+{
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "heavybag: rdns parked write event");
+}
+
+
+/*
+ * May a resolver answer for `job` act on its request? Only when the request
+ * is still exactly where this job suspended it: the module ctx is the one
+ * that started the job (an internal redirect replaces it by NULL or a fresh
+ * ctx), that ctx still points at this job in the PENDING state, and the
+ * request is still parked by us -- or the answer is arriving synchronously,
+ * from inside this job's own ngx_resolve_addr/name call. Anything else is an
+ * orphaned job: the request has moved on (and may be in another content
+ * handler), so the answer is dropped without touching the request.
+ */
+static ngx_uint_t
+ngx_http_heavybag_rdns_owned(ngx_http_heavybag_rdns_job_t *job)
+{
+    ngx_http_request_t       *r;
+    ngx_http_heavybag_ctx_t  *ctx;
+
+    r = job->r;
+    ctx = ngx_http_get_module_ctx(r, ngx_http_heavybag_module);
+
+    return ctx != NULL
+           && ctx == job->ctx
+           && ctx->rdns_job == job
+           && ctx->rdns_state == HEAVYBAG_RDNS_STATE_PENDING
+           && (job->sync
+               || r->write_event_handler == ngx_http_heavybag_rdns_parked);
+}
+
+
+/*
+ * An owned lookup reached its outcome: latch it in the ctx, release the
+ * pending slot, write the cache and bump the outcome counter. Never resumes
+ * the request -- that is the async caller's job (ngx_http_heavybag_rdns_wake).
+ */
+static void
+ngx_http_heavybag_rdns_finish(ngx_http_heavybag_rdns_job_t *job,
+    ngx_uint_t status)
+{
+    ngx_http_request_t             *r;
+    ngx_http_heavybag_ctx_t        *ctx;
+    ngx_http_heavybag_stat_shm_t   *sh;
+    ngx_http_heavybag_main_conf_t  *wmcf;
+
+    r = job->r;
+    ctx = job->ctx;
+
+    ctx->rdns_state = HEAVYBAG_RDNS_STATE_DONE;
+    ctx->rdns_verified = (status == HEAVYBAG_RDNS_CONFIRMED);
+    ctx->rdns_job = NULL;
+
+    ngx_http_heavybag_rdns_release(job);
+
+    wmcf = ngx_http_get_module_main_conf(r, ngx_http_heavybag_module);
+
+    if (wmcf->rdns_zone != NULL) {
+        ngx_http_heavybag_rdns_cache_put(wmcf->rdns_zone->data, &job->sa,
+                                         &job->host, status);
+    }
+
+    sh = ngx_http_heavybag_rdns_stat(r);
+    if (sh != NULL) {
+        (void) ngx_atomic_fetch_add(ctx->rdns_verified ? &sh->http_rdns_verified
+                                                       : &sh->http_rdns_failed, 1);
+    }
+
+    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "heavybag: rdns done: status %ui host \"%V\" verified %ui",
+                   status, &job->host, (ngx_uint_t) ctx->rdns_verified);
+}
+
+
+/* resume a request suspended in PREACCESS (the phase handler re-runs) */
+static void
+ngx_http_heavybag_rdns_wake(ngx_http_request_t *r)
+{
+    ngx_connection_t  *c;
+
+    c = r->connection;
+
+    ngx_http_set_log_request(c->log, r);
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0, "heavybag: rdns resume");
+
+    r->read_event_handler = ngx_http_block_reading;
+    r->write_event_handler = ngx_http_core_run_phases;
+
+    ngx_http_core_run_phases(r);
+    ngx_http_run_posted_requests(c);
+}
+
+
+/*
+ * Request pool cleanup (one per job): the request died with this job's
+ * lookup outstanding -- client gone, or the job was orphaned by an internal
+ * redirect and the request ended before the resolver answered. Cancel the
+ * resolver ctx so its handler can never run against the freed request, and
+ * give back the pending slot. Pool cleanups run before the pool memory is
+ * released, so the job (and the sockaddr the resolver ctx points at) is
+ * still valid here.
+ */
+static void
+ngx_http_heavybag_rdns_cleanup(void *data)
+{
+    ngx_http_heavybag_rdns_job_t  *job = data;
+
+    ngx_http_heavybag_rdns_cancel(job);
+}
+
+
+/* PTR answer: suffix check, then chain the forward A/AAAA lookup */
+static void
+ngx_http_heavybag_rdns_ptr_handler(ngx_resolver_ctx_t *rctx)
+{
+    ngx_int_t                      state;
+    ngx_uint_t                     async;
+    ngx_msec_int_t                 left;
+    ngx_resolver_ctx_t            *fctx;
+    ngx_http_request_t            *r;
+    ngx_http_heavybag_ctx_t       *ctx;
+    ngx_http_core_loc_conf_t      *clcf;
+    ngx_http_heavybag_loc_conf_t  *wlcf;
+    ngx_http_heavybag_rdns_job_t  *job;
+
+    job = rctx->data;
+    r = job->r;
+    state = rctx->state;
+
+    if (!ngx_http_heavybag_rdns_owned(job)) {
+        /* orphaned (internal redirect while pending): drop the answer, never
+         * touch the request's (NULL / foreign) ctx or its phases */
+        job->rctx = NULL;
+        ngx_resolve_addr_done(rctx);
+        ngx_http_heavybag_rdns_release(job);
+
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "heavybag: rdns PTR answer for an orphaned lookup dropped");
+        return;
+    }
+
+    ctx = job->ctx;
+    async = !job->sync;
+
+    if (state == NGX_OK) {
+        /* rctx->name is resolver memory, freed by ngx_resolve_addr_done */
+        ngx_http_heavybag_rdns_host_set(job, &rctx->name);
+    }
+
+    job->rctx = NULL;
+    ngx_resolve_addr_done(rctx);
+
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "heavybag: rdns PTR state %i host \"%V\"",
+                   state, &job->host);
+
+    if (state != NGX_OK) {
+        ngx_http_heavybag_rdns_finish(job,
+            (state == NGX_RESOLVE_NXDOMAIN) ? HEAVYBAG_RDNS_NEGATIVE
+                                            : HEAVYBAG_RDNS_ERROR);
+        goto wake;
+    }
+
+    if (job->host.len == 0) {
+        ngx_http_heavybag_rdns_finish(job, HEAVYBAG_RDNS_NEGATIVE);
+        goto wake;
+    }
+
+    wlcf = ngx_http_get_module_loc_conf(r, ngx_http_heavybag_module);
+
+    if (!ngx_http_heavybag_rdns_suffix_match(wlcf->rdns_suffixes[job->class],
+                                             &job->host))
+    {
+        ngx_http_heavybag_rdns_finish(job, HEAVYBAG_RDNS_UNCONFIRMED);
+        goto wake;
+    }
+
+    /*
+     * One overall deadline for the whole verification: the forward lookup
+     * only gets what the PTR step left of resolver_timeout, so the request is
+     * never suspended longer than one resolver_timeout. Nothing left -> fail
+     * closed (never hand the resolver timeout 0: that means "no timeout").
+     */
+    left = (ngx_msec_int_t) (job->deadline - ngx_current_msec);
+
+    if (left <= 0) {
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "heavybag: rdns deadline reached before the forward lookup");
+        ngx_http_heavybag_rdns_finish(job, HEAVYBAG_RDNS_ERROR);
+        goto wake;
+    }
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    fctx = ngx_resolve_start(clcf->resolver, NULL);
+    if (fctx == NULL || fctx == NGX_NO_RESOLVER) {
+        ngx_http_heavybag_rdns_finish(job, HEAVYBAG_RDNS_ERROR);
+        goto wake;
+    }
+
+    fctx->name = job->host;
+    fctx->handler = ngx_http_heavybag_rdns_name_handler;
+    fctx->data = job;
+    fctx->timeout = (ngx_msec_t) left;
+
+    job->rctx = fctx;
+    job->rctx_addr = 0;
+
+    job->sync = 1;
+
+    if (ngx_resolve_name(fctx) != NGX_OK) {
+        /* the resolver freed fctx itself */
+        job->rctx = NULL;
+        ngx_http_heavybag_rdns_finish(job, HEAVYBAG_RDNS_ERROR);
+    }
+
+    job->sync = !async;
+
+wake:
+
+    /* last statement: the resumed phases may finalize and free the request */
+    if (async && ctx->rdns_state == HEAVYBAG_RDNS_STATE_DONE) {
+        ngx_http_heavybag_rdns_wake(r);
+    }
+}
+
+
+/* forward A/AAAA answer: the client address must be among them */
+static void
+ngx_http_heavybag_rdns_name_handler(ngx_resolver_ctx_t *rctx)
+{
+    u_char                         text[NGX_SOCKADDR_STRLEN];
+    ngx_str_t                      addr;
+    ngx_int_t                      state;
+    ngx_uint_t                     i, async, match, status;
+    ngx_http_request_t            *r;
+    ngx_http_heavybag_rdns_job_t  *job;
+
+    job = rctx->data;
+    r = job->r;
+
+    if (!ngx_http_heavybag_rdns_owned(job)) {
+        job->rctx = NULL;
+        ngx_resolve_name_done(rctx);
+        ngx_http_heavybag_rdns_release(job);
+
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "heavybag: rdns forward answer for an orphaned lookup "
+                       "dropped");
+        return;
+    }
+
+    async = !job->sync;
+
+    state = rctx->state;
+    match = 0;
+
+    if (state == NGX_OK) {
+        for (i = 0; i < rctx->naddrs; i++) {
+            if (ngx_cmp_sockaddr(rctx->addrs[i].sockaddr, rctx->addrs[i].socklen,
+                                 &job->sa.sockaddr, job->socklen, 0)
+                == NGX_OK)
+            {
+                match = 1;
+                break;
+            }
+        }
+    }
+
+    job->rctx = NULL;
+    ngx_resolve_name_done(rctx);
+
+    if (match) {
+        status = HEAVYBAG_RDNS_CONFIRMED;
+
+    } else if (state == NGX_OK || state == NGX_RESOLVE_NXDOMAIN) {
+        status = HEAVYBAG_RDNS_NEGATIVE;
+
+        /* PTR matched a crawler suffix but the name does not map back to the
+         * client: the classic spoofed-PTR signature */
+        addr.data = text;
+        addr.len = ngx_sock_ntop(&job->sa.sockaddr, job->socklen,
+                                 text, NGX_SOCKADDR_STRLEN, 0);
+
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                      "heavybag: rdns forward-confirm failed: %V has PTR "
+                      "\"%V\" but its A/AAAA does not contain that address",
+                      &addr, &job->host);
+
+    } else {
+        status = HEAVYBAG_RDNS_ERROR;
+    }
+
+    ngx_http_heavybag_rdns_finish(job, status);
+
+    if (async) {
+        ngx_http_heavybag_rdns_wake(r);
+    }
+}
+
+
+/*
+ * Verify the client by FCrDNS for class ctx->ua. NGX_OK = verified (lift),
+ * NGX_DECLINED = not verified (the geo verdict stands), NGX_AGAIN = lookup
+ * started, request suspended (return NGX_AGAIN from the phase handler),
+ * NGX_HTTP_INTERNAL_SERVER_ERROR = could not arm the read event.
+ *
+ * A DONE ctx (the resumed pass) answers from the latch and never re-resolves.
+ */
+static ngx_int_t
+ngx_http_heavybag_rdns_verify(ngx_http_request_t *r,
+    ngx_http_heavybag_loc_conf_t *wlcf, ngx_http_heavybag_ctx_t *ctx,
+    struct sockaddr *sa)
+{
+    socklen_t                        socklen;
+    ngx_str_t                        host;
+    ngx_uint_t                       status, verified;
+    ngx_array_t                     *suffixes;
+    ngx_sockaddr_t                   nsa;
+    ngx_pool_cleanup_t              *cln;
+    ngx_resolver_ctx_t              *rctx;
+    ngx_http_core_loc_conf_t        *clcf;
+    ngx_http_heavybag_rdns_job_t    *job;
+    ngx_http_heavybag_stat_shm_t    *sh;
+    ngx_http_heavybag_main_conf_t   *wmcf;
+    ngx_http_heavybag_rdns_cache_t  *cache;
+
+    if (ctx->rdns_state == HEAVYBAG_RDNS_STATE_DONE) {
+        return ctx->rdns_verified ? NGX_OK : NGX_DECLINED;
+    }
+
+    if (ctx->rdns_state == HEAVYBAG_RDNS_STATE_PENDING) {
+        return NGX_AGAIN;   /* defensive: PREACCESS returns before this */
+    }
+
+    wmcf = ngx_http_get_module_main_conf(r, ngx_http_heavybag_module);
+
+    /* config-time guarantee (merge emerg); defensive fail-closed otherwise */
+    if (wmcf->rdns_zone == NULL
+        || ngx_http_heavybag_rdns_set_addr(&nsa, &socklen, sa) != NGX_OK)
+    {
+        return NGX_DECLINED;
+    }
+
+    cache = wmcf->rdns_zone->data;
+    suffixes = wlcf->rdns_suffixes[ctx->ua];
+    sh = ngx_http_heavybag_rdns_stat(r);
+
+    status = ngx_http_heavybag_rdns_cache_get(cache, &nsa, r->pool, &host);
+
+    if (status != 0
+        && !(status == HEAVYBAG_RDNS_UNCONFIRMED
+             && ngx_http_heavybag_rdns_suffix_match(suffixes, &host)))
+    {
+        verified = (status == HEAVYBAG_RDNS_CONFIRMED
+                    && ngx_http_heavybag_rdns_suffix_match(suffixes, &host));
+
+        ctx->rdns_state = HEAVYBAG_RDNS_STATE_DONE;
+        ctx->rdns_verified = verified;
+
+        if (sh != NULL) {
+            (void) ngx_atomic_fetch_add(&sh->http_rdns_cache_hits, 1);
+        }
+
+        ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "heavybag: rdns cache hit: status %ui host \"%V\" "
+                       "verified %ui", status, &host, verified);
+
+        return verified ? NGX_OK : NGX_DECLINED;
+    }
+
+    /* miss (or an UNCONFIRMED entry this class's suffixes do match) */
+
+    if (ngx_http_heavybag_rdns_pending >= HEAVYBAG_RDNS_MAX_PENDING) {
+        ctx->rdns_state = HEAVYBAG_RDNS_STATE_DONE;
+        ctx->rdns_verified = 0;
+
+        if (sh != NULL) {
+            (void) ngx_atomic_fetch_add(&sh->http_rdns_failed, 1);
+        }
+
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "heavybag: rdns pending cap reached, not verified");
+
+        return NGX_DECLINED;
+    }
+
+    /* the job and its pool cleanup exist before any resolver ctx does */
+    job = ngx_pcalloc(r->pool, sizeof(ngx_http_heavybag_rdns_job_t));
+    if (job == NULL) {
+        return NGX_DECLINED;
+    }
+
+    cln = ngx_pool_cleanup_add(r->pool, 0);
+    if (cln == NULL) {
+        return NGX_DECLINED;
+    }
+
+    cln->handler = ngx_http_heavybag_rdns_cleanup;
+    cln->data = job;
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    rctx = ngx_resolve_start(clcf->resolver, NULL);
+
+    if (rctx == NGX_NO_RESOLVER) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "heavybag: waf_verified_bot_rdns without a resolver");
+        return NGX_DECLINED;
+    }
+
+    if (rctx == NULL) {
+        return NGX_DECLINED;
+    }
+
+    job->r = r;
+    job->ctx = ctx;
+    job->class = ctx->ua;
+    job->sa = nsa;
+    job->socklen = socklen;
+    job->deadline = ngx_current_msec + clcf->resolver_timeout;
+
+    rctx->addr.sockaddr = &job->sa.sockaddr;
+    rctx->addr.socklen = job->socklen;
+    rctx->handler = ngx_http_heavybag_rdns_ptr_handler;
+    rctx->data = job;
+    rctx->timeout = clcf->resolver_timeout;
+
+    job->rctx = rctx;
+    job->rctx_addr = 1;
+
+    ctx->rdns_job = job;
+    ctx->rdns_state = HEAVYBAG_RDNS_STATE_PENDING;
+
+    ngx_http_heavybag_rdns_pending++;
+    job->inflight = 1;
+
+    if (sh != NULL) {
+        (void) ngx_atomic_fetch_add(&sh->http_rdns_lookups, 1);
+    }
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "heavybag: rdns PTR lookup started");
+
+    job->sync = 1;
+
+    if (ngx_resolve_addr(rctx) != NGX_OK) {
+        /*
+         * The resolver is done with rctx: every NGX_ERROR path frees it
+         * except one -- a coalesced query (rn->waiting) whose timer-event
+         * allocation fails (ngx_resolver.c, ngx_resolve_addr: "if
+         * (rn->waiting) { if (ngx_resolver_set_timeout(r, ctx) != NGX_OK)
+         * return NGX_ERROR;"), which returns with rctx neither freed nor
+         * queued. The two cannot be told apart from here and freeing it
+         * ourselves would double-free on every other path, so that
+         * allocation-failure case is an accepted leak of one resolver ctx
+         * (it is unreachable by the resolver and never calls back).
+         */
+        job->rctx = NULL;
+        ngx_http_heavybag_rdns_finish(job, HEAVYBAG_RDNS_ERROR);
+    }
+
+    job->sync = 0;
+
+    if (ctx->rdns_state == HEAVYBAG_RDNS_STATE_DONE) {
+        /* answered synchronously from the resolver's own cache */
+        return ctx->rdns_verified ? NGX_OK : NGX_DECLINED;
+    }
+
+    /* suspend: watch for a client abort while the lookup runs */
+    if (r->connection->read->ready) {
+        ngx_post_event(r->connection->read, &ngx_posted_events);
+
+    } else if (ngx_handle_read_event(r->connection->read, 0) != NGX_OK) {
+        /* the request is about to be finalized with 500: the lookup must
+         * not call back into it -- cancel it and leave a terminal state */
+        ngx_http_heavybag_rdns_cancel(job);
+        ctx->rdns_job = NULL;
+        ctx->rdns_state = HEAVYBAG_RDNS_STATE_DONE;
+        ctx->rdns_verified = 0;
+
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    r->read_event_handler = ngx_http_test_reading;
+    r->write_event_handler = ngx_http_heavybag_rdns_parked;
+
+    return NGX_AGAIN;
+}
+
+
+/*
  * PREACCESS phase. Order is cheap -> expensive: IP reputation
  * (blocklist/geo/flags) -> bot heuristics (string match) -> scanner regex.
  * Subrequests and internal redirects are never re-scanned.
@@ -972,10 +2182,10 @@ ngx_http_heavybag_sig_cookie_lookup(ngx_http_request_t *r, ngx_regex_t **re_buck
 static ngx_int_t
 ngx_http_heavybag_preaccess_handler(ngx_http_request_t *r)
 {
-    ngx_int_t                   rc;
+    ngx_int_t                   rc, vrc;
     ngx_str_t                   reason;
     uint16_t                    cc16, matched;
-    ngx_uint_t                  idx, k;
+    ngx_uint_t                  idx, k, ua_done, lifted, resumed;
     struct sockaddr            *sa;
     ngx_http_heavybag_ctx_t         *ctx;
     ngx_http_heavybag_verdict_t      verdict;
@@ -1001,6 +2211,25 @@ ngx_http_heavybag_preaccess_handler(ngx_http_request_t *r)
         return NGX_ERROR;
     }
 
+    /*
+     * FCrDNS suspend / resume latch (waf_verified_bot_rdns). PENDING: a lookup
+     * is in flight and nothing may run (defensive -- the write handler is the
+     * empty handler while suspended). DONE at ENTRY: this is the pass resumed
+     * by the resolver handler; the earlier pass already counted the request,
+     * so the per-request counters below are skipped, and the verified-bot
+     * stage answers from the latched result instead of re-resolving. Every
+     * stage before that one is pure and deterministic, so re-running it is
+     * safe. ctx is zeroed on an internal redirect, which therefore starts at
+     * NONE (and is served by the shared rdns cache); a lookup still running
+     * for the pre-redirect ctx is orphaned and its answer dropped without
+     * touching the request (ngx_http_heavybag_rdns_owned).
+     */
+    if (ctx->rdns_state == HEAVYBAG_RDNS_STATE_PENDING) {
+        return NGX_AGAIN;
+    }
+
+    resumed = (ctx->rdns_state == HEAVYBAG_RDNS_STATE_DONE);
+
     /* resolve the shared counters + this vhost's slot (slot 0 fallback) */
     wmcf = ngx_http_get_module_main_conf(r, ngx_http_heavybag_module);
     wscf = ngx_http_get_module_srv_conf(r, ngx_http_heavybag_module);
@@ -1017,8 +2246,9 @@ ngx_http_heavybag_preaccess_handler(ngx_http_request_t *r)
     sh = (r->internal == 0 && wmcf->stat_zone != NULL)
          ? wmcf->stat_zone->data : NULL;
 
-    /* count this request once, before any verdict is reached */
-    if (sh != NULL) {
+    /* count this request once, before any verdict is reached (not again on
+     * the pass resumed after an rDNS lookup) */
+    if (sh != NULL && !resumed) {
         (void) ngx_atomic_fetch_add(&sh->http_requests_total, 1);
         if (idx < sh->nvhosts) {
             v = ngx_http_heavybag_stat_vhost(sh, idx);
@@ -1027,6 +2257,7 @@ ngx_http_heavybag_preaccess_handler(ngx_http_request_t *r)
     }
 
     sa = ngx_http_heavybag_client_sa(r, wlcf, ctx);
+    ua_done = 0;   /* set once this handler has run ua_classify */
 
     rc = ngx_http_heavybag_reputation_check(&wlcf->rep, sa, &reason, &verdict);
 
@@ -1043,6 +2274,81 @@ ngx_http_heavybag_preaccess_handler(ngx_http_request_t *r)
         ctx->asn_done = 1;
     }
     cc16 = (uint16_t) ((verdict.country[0] << 8) | verdict.country[1]);
+
+    /*
+     * Verified-crawler geo-whitelist bypass (waf_geo_whitelist_verified_bot).
+     * Lifts ONLY the GEO_WHITELIST 404: reputation_check() returns it after the
+     * allowlist / blocklist / flag / ASN / flag_cc steps, so every explicit deny
+     * has already had its say, and nothing is skipped downstream -- the request
+     * continues through method / rate / spoof / bot_block / fake-bot / scanner /
+     * signature stages exactly like a whitelisted-country request, and any later
+     * block verdict overrides the reason. Matching is class-level: a "Googlebot"
+     * UA from a Bing range passes when both live in the same class's list.
+     *
+     * A no-record miss (cc16 == 0) is not lifted when `waf_flag_block unknown`
+     * is set: reputation_check() returns the whitelist verdict before that
+     * token is consulted, so lifting it would silently drop the operator's
+     * "deny unresolvable sources" policy.
+     *
+     * reputation_check() is shared with the stream / mail heads and stays
+     * untouched; the reason swap happens here on the HTTP side only. The class
+     * guard stays to the LEFT of the array index (REGULAR / EMPTY are >=
+     * HEAVYBAG_UA_LIST_MAX), same as the fake-bot stage below.
+     *
+     * The UA is classified here with THIS location's lists (not trusted from
+     * ctx->classified, which an earlier-phase $waf_type read may have set under
+     * a different -- e.g. server-level -- loc conf), and ua_done keeps the
+     * classify stage below from running it a second time.
+     */
+    if (wlcf->geo_whitelist_verified_bot
+        && rc == NGX_HTTP_NOT_FOUND
+        && verdict.reason == HEAVYBAG_REASON_GEO_WHITELIST
+        && !(cc16 == 0 && wlcf->rep.flag_block_unknown))
+    {
+        ngx_http_heavybag_ua_classify(r, wlcf, ctx);
+        ua_done = 1;
+
+        lifted = 0;
+
+        if (ctx->ua == HEAVYBAG_UA_CRAWLER || ctx->ua == HEAVYBAG_UA_AI_CRAWLER) {
+
+            lifted = (wlcf->verified_bot_cidrs[ctx->ua] != NULL
+                      && ngx_cidr_match(sa, wlcf->verified_bot_cidrs[ctx->ua])
+                         == NGX_OK);
+
+            /*
+             * FCrDNS fallback (waf_verified_bot_rdns) when the CIDR check
+             * fails or the class has no list. A cache miss suspends the
+             * request (NGX_AGAIN) until the resolver answers; the resumed
+             * pass lands here again with the latched result. Not verified,
+             * timed out or failed -> the 404 stands (never fails open).
+             */
+            if (!lifted && wlcf->rdns_suffixes[ctx->ua] != NULL) {
+                vrc = ngx_http_heavybag_rdns_verify(r, wlcf, ctx, sa);
+
+                if (vrc == NGX_AGAIN || vrc == NGX_HTTP_INTERNAL_SERVER_ERROR) {
+                    return vrc;
+                }
+
+                lifted = (vrc == NGX_OK);
+            }
+        }
+
+        if (lifted) {
+            rc = NGX_DECLINED;
+            verdict.reason = HEAVYBAG_REASON_VERIFIED_BOT;
+
+            ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "heavybag: geo whitelist lifted for verified %V%s",
+                           &ngx_http_heavybag_type_str[ctx->ua],
+                           (ctx->rdns_state == HEAVYBAG_RDNS_STATE_DONE)
+                           ? " (rdns)" : "");
+
+            if (sh != NULL) {
+                (void) ngx_atomic_fetch_add(&sh->http_verified_bot_geo_bypass, 1);
+            }
+        }
+    }
 
     if (rc != NGX_DECLINED) {
         if (ngx_http_heavybag_finalize_decision(r, ctx, wlcf, verdict.reason,
@@ -1148,8 +2454,15 @@ ngx_http_heavybag_preaccess_handler(ngx_http_request_t *r)
      * a separate policy. With bot_block on, only the unambiguously-hostile
      * outcomes (scanner tools, missing UA) are dropped -- crawler/ai-crawler/
      * bot stay flag-only for the operator to act on via $waf_type.
+     * Skipped only when the verified-crawler geo bypass above already ran it
+     * with this same wlcf (ua_classify has no internal idempotence latch).
+     * Deliberately NOT keyed on ctx->classified: an earlier-phase $waf_type
+     * read may have classified under another loc conf, and this stage has
+     * always re-classified with the PREACCESS location's lists.
      */
-    ngx_http_heavybag_ua_classify(r, wlcf, ctx);
+    if (!ua_done) {
+        ngx_http_heavybag_ua_classify(r, wlcf, ctx);
+    }
 
     /* UA distribution over every reputation-passed (classified) request */
     if (sh != NULL && (ngx_uint_t) ctx->ua < HEAVYBAG_UA_MAX) {
@@ -1339,7 +2652,9 @@ ngx_http_heavybag_preaccess_handler(ngx_http_request_t *r)
 
 allowed:
 
-    /* allowed: record the (allowlist or none) reason and the allow counters */
+    /* allowed: record the (allowlist / verified_bot / none) reason and the
+     * allow counters. VERIFIED_BOT needs no extra counter here: its own
+     * http_verified_bot_geo_bypass is bumped where the verdict is lifted. */
     ctx->reason = verdict.reason;
     ctx->verdict_set = 1;
 
@@ -1381,6 +2696,7 @@ ngx_http_heavybag_create_loc_conf(ngx_conf_t *cf)
     conf->mode = NGX_CONF_UNSET_UINT;
     conf->bot_block = NGX_CONF_UNSET;
     conf->fake_bot_block = NGX_CONF_UNSET;
+    conf->geo_whitelist_verified_bot = NGX_CONF_UNSET;
     conf->spoof_block = NGX_CONF_UNSET;
     conf->mail_failopen = NGX_CONF_UNSET;
     conf->allowlist_scope = NGX_CONF_UNSET_UINT;
@@ -1409,6 +2725,8 @@ ngx_http_heavybag_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_uint_value(conf->mode, prev->mode, HEAVYBAG_MODE_ENFORCE);
     ngx_conf_merge_value(conf->bot_block, prev->bot_block, 0);
     ngx_conf_merge_value(conf->fake_bot_block, prev->fake_bot_block, 0);
+    ngx_conf_merge_value(conf->geo_whitelist_verified_bot,
+                         prev->geo_whitelist_verified_bot, 0);
     ngx_conf_merge_value(conf->spoof_block, prev->spoof_block, 0);
     /* default ON: preserve the historic fail-OPEN on a bad mail Client-IP */
     ngx_conf_merge_value(conf->mail_failopen, prev->mail_failopen, 1);
@@ -1459,6 +2777,47 @@ ngx_http_heavybag_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
         if (conf->verified_bot_list[i].data == NULL) {
             conf->verified_bot_list[i] = prev->verified_bot_list[i];
             conf->verified_bot_cidrs[i] = prev->verified_bot_cidrs[i];
+        }
+    }
+
+    /* FCrDNS suffixes: per class, a level that set a class owns it outright */
+    for (i = 0; i < HEAVYBAG_UA_LIST_MAX; i++) {
+        if (conf->rdns_suffixes[i] == NULL) {
+            conf->rdns_suffixes[i] = prev->rdns_suffixes[i];
+        }
+    }
+
+    /*
+     * An effective waf_verified_bot_rdns needs the shared cache (http{} is
+     * fully parsed by merge time, so directive order does not matter) and a
+     * real resolver for THIS location: nginx gives an unset `resolver` a dummy
+     * with no name servers, on which every lookup would fail -- the feature
+     * would silently never verify anything. Both are config errors, not a
+     * runtime surprise. cf->ctx->loc_conf is the conf being merged here.
+     */
+    if (conf->rdns_suffixes[HEAVYBAG_UA_CRAWLER] != NULL
+        || conf->rdns_suffixes[HEAVYBAG_UA_AI_CRAWLER] != NULL)
+    {
+        ngx_http_heavybag_main_conf_t  *wmcf;
+        ngx_http_core_loc_conf_t       *clcf;
+
+        wmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_heavybag_module);
+
+        if (wmcf->rdns_zone == NULL) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "waf_verified_bot_rdns requires "
+                               "\"waf_rdns_cache zone=<size>\" in http{}");
+            return NGX_CONF_ERROR;
+        }
+
+        clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+
+        if (clcf->resolver == NULL || clcf->resolver->connections.nelts == 0) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "waf_verified_bot_rdns requires a \"resolver\" "
+                               "for every server / location it applies to "
+                               "(none configured for \"%V\")", &clcf->name);
+            return NGX_CONF_ERROR;
         }
     }
 
@@ -1721,6 +3080,280 @@ ngx_http_heavybag_set_verified_bot(ngx_conf_t *cf, ngx_command_t *cmd, void *con
     }
 
     wlcf->verified_bot_list[cat] = value[2];
+
+    return NGX_CONF_OK;
+}
+
+
+/*
+ * waf_verified_bot_rdns <crawler|ai_crawler> <suffix> [suffix...]: the FCrDNS
+ * hostname suffixes for one verifiable class. Each suffix is normalized to
+ * lower case with one leading and one trailing dot dropped, so ".googlebot.com",
+ * "googlebot.com" and "googlebot.com." all mean "googlebot.com or any name
+ * below it". Rejected: empty labels, bytes outside [a-z0-9-], longer than a DNS
+ * name, or a single label ("com" would let anyone who controls a .com zone
+ * verify). Also rejected: a suffix equal to or below a known shared-tenant
+ * zone (ngx_http_heavybag_rdns_shared_zones) -- any cloud / hosting customer
+ * can set a forward-confirming PTR there (e.g. every GCE VM has one under
+ * bc.googleusercontent.com), so such a suffix would be a full bypass.
+ * Setting a class replaces the parent level's list for that class; the same
+ * class twice at one level is a duplicate. The waf_rdns_cache and resolver
+ * requirements are checked at merge, once the whole http{} is known.
+ */
+
+/* zones where tenants control (forward-confirming) PTR names; lower-case,
+ * matched on a label boundary against the normalized suffix */
+static ngx_str_t  ngx_http_heavybag_rdns_shared_zones[] = {
+    ngx_string("googleusercontent.com"),
+    ngx_string("amazonaws.com"),          /* incl. compute.amazonaws.com */
+    ngx_string("cloudapp.azure.com"),
+    ngx_string("cloudapp.net"),
+    ngx_string("azurewebsites.net"),
+    ngx_string("cloudfront.net"),
+    ngx_string("appspot.com"),
+    ngx_string("herokuapp.com"),
+    ngx_string("linodeusercontent.com"),
+    ngx_string("digitaloceanspaces.com"),
+    ngx_string("vultrusercontent.com"),
+    ngx_null_string
+};
+
+
+static char *
+ngx_http_heavybag_set_verified_bot_rdns(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_http_heavybag_loc_conf_t  *wlcf = conf;
+
+    u_char                  *p;
+    size_t                   i;
+    ngx_str_t               *value, s, *sfx, *z;
+    ngx_uint_t               n, dots;
+    ngx_array_t             *list;
+    ngx_http_heavybag_ua_e   cat;
+
+    value = cf->args->elts;
+
+    if (value[1].len == sizeof("crawler") - 1
+        && ngx_strncmp(value[1].data, "crawler", value[1].len) == 0)
+    {
+        cat = HEAVYBAG_UA_CRAWLER;
+
+    } else if (value[1].len == sizeof("ai_crawler") - 1
+               && ngx_strncmp(value[1].data, "ai_crawler", value[1].len) == 0)
+    {
+        cat = HEAVYBAG_UA_AI_CRAWLER;
+
+    } else {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+            "waf_verified_bot_rdns: unknown class \"%V\" "
+            "(expected \"crawler\" or \"ai_crawler\")", &value[1]);
+        return NGX_CONF_ERROR;
+    }
+
+    if (wlcf->rdns_suffixes[cat] != NULL) {
+        return "is duplicate";
+    }
+
+    list = ngx_array_create(cf->pool, cf->args->nelts - 2, sizeof(ngx_str_t));
+    if (list == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    for (n = 2; n < cf->args->nelts; n++) {
+
+        s = value[n];
+
+        if (s.len > 0 && s.data[0] == '.') {
+            s.data++;
+            s.len--;
+        }
+
+        if (s.len > 0 && s.data[s.len - 1] == '.') {
+            s.len--;
+        }
+
+        if (s.len == 0 || s.len > HEAVYBAG_RDNS_HOST_MAX) {
+            goto invalid;
+        }
+
+        p = ngx_pnalloc(cf->pool, s.len);
+        if (p == NULL) {
+            return NGX_CONF_ERROR;
+        }
+
+        dots = 0;
+
+        for (i = 0; i < s.len; i++) {
+            p[i] = ngx_tolower(s.data[i]);
+
+            if (p[i] == '.') {
+                if (i == 0 || i == s.len - 1 || p[i - 1] == '.') {
+                    goto invalid;
+                }
+                dots++;
+                continue;
+            }
+
+            if (!((p[i] >= 'a' && p[i] <= 'z') || (p[i] >= '0' && p[i] <= '9')
+                  || p[i] == '-'))
+            {
+                goto invalid;
+            }
+        }
+
+        if (dots == 0) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                "waf_verified_bot_rdns: suffix \"%V\" is a single label; "
+                "use at least a registered domain (e.g. \"googlebot.com\")",
+                &value[n]);
+            return NGX_CONF_ERROR;
+        }
+
+        s.data = p;
+
+        for (z = ngx_http_heavybag_rdns_shared_zones; z->len; z++) {
+
+            if (s.len < z->len
+                || ngx_memcmp(s.data + s.len - z->len, z->data, z->len) != 0
+                || (s.len > z->len && s.data[s.len - z->len - 1] != '.'))
+            {
+                continue;
+            }
+
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                "waf_verified_bot_rdns: suffix \"%V\" is inside the "
+                "shared-tenant zone \"%V\": any customer of that hosting / "
+                "cloud provider can get a forward-confirming PTR there, so it "
+                "verifies nothing; use only zones exclusive to the crawler "
+                "operator (e.g. \"googlebot.com\", \"search.msn.com\")",
+                &value[n], z);
+            return NGX_CONF_ERROR;
+        }
+
+        sfx = ngx_array_push(list);
+        if (sfx == NULL) {
+            return NGX_CONF_ERROR;
+        }
+
+        sfx->data = p;
+        sfx->len = s.len;
+    }
+
+    wlcf->rdns_suffixes[cat] = list;
+
+    return NGX_CONF_OK;
+
+invalid:
+
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "waf_verified_bot_rdns: invalid suffix \"%V\"", &value[n]);
+    return NGX_CONF_ERROR;
+}
+
+
+/*
+ * waf_rdns_cache zone=<size> [valid=<time>] [invalid=<time>]: declare the one
+ * shared FCrDNS result cache (http{} only). valid = TTL of a confirmed entry
+ * (default 1h), invalid = TTL of a negative one (default 10m); errors and
+ * timeouts are always cached for HEAVYBAG_RDNS_ERROR_TTL (60s) to bound the
+ * DNS load an unresolvable source can cause. 0 disables caching that outcome.
+ */
+static char *
+ngx_http_heavybag_set_rdns_cache(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_heavybag_main_conf_t  *wmcf = conf;
+
+    ssize_t                          size;
+    ngx_int_t                        t;
+    ngx_str_t                       *value, s, name;
+    ngx_uint_t                       i;
+    ngx_shm_zone_t                  *zone;
+    ngx_http_heavybag_rdns_cache_t  *cache;
+
+    if (wmcf->rdns_zone != NULL) {
+        return "is duplicate";
+    }
+
+    cache = ngx_pcalloc(cf->pool, sizeof(ngx_http_heavybag_rdns_cache_t));
+    if (cache == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    cache->valid = 3600;
+    cache->invalid = 600;
+    size = 0;
+
+    value = cf->args->elts;
+
+    for (i = 1; i < cf->args->nelts; i++) {
+
+        if (ngx_strncmp(value[i].data, "zone=", 5) == 0) {
+            s.data = value[i].data + 5;
+            s.len = value[i].len - 5;
+
+            size = ngx_parse_size(&s);
+            if (size == NGX_ERROR || size < (ssize_t) (8 * ngx_pagesize)) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "waf_rdns_cache: invalid or too-small zone "
+                                   "size \"%V\" (need at least %uz bytes)",
+                                   &value[i], (size_t) (8 * ngx_pagesize));
+                return NGX_CONF_ERROR;
+            }
+
+            continue;
+        }
+
+        if (ngx_strncmp(value[i].data, "valid=", 6) == 0
+            || ngx_strncmp(value[i].data, "invalid=", 8) == 0)
+        {
+            s.data = (u_char *) ngx_strchr(value[i].data, '=') + 1;
+            s.len = value[i].data + value[i].len - s.data;
+
+            t = ngx_parse_time(&s, 1);
+            if (t == NGX_ERROR) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "waf_rdns_cache: invalid time \"%V\"",
+                                   &value[i]);
+                return NGX_CONF_ERROR;
+            }
+
+            if (value[i].data[0] == 'v') {
+                cache->valid = (time_t) t;
+            } else {
+                cache->invalid = (time_t) t;
+            }
+
+            continue;
+        }
+
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "waf_rdns_cache: invalid parameter \"%V\"", &value[i]);
+        return NGX_CONF_ERROR;
+    }
+
+    if (size == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "waf_rdns_cache: \"zone=<size>\" is required");
+        return NGX_CONF_ERROR;
+    }
+
+    ngx_str_set(&name, "waf_rdns");
+
+    zone = ngx_shared_memory_add(cf, &name, (size_t) size,
+                                 &ngx_http_heavybag_module);
+    if (zone == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    if (zone->data != NULL) {
+        return "is duplicate";
+    }
+
+    zone->init = ngx_http_heavybag_rdns_init_zone;
+    zone->data = cache;
+
+    wmcf->rdns_zone = zone;
 
     return NGX_CONF_OK;
 }

@@ -421,6 +421,11 @@ CTEST(stat_snapshot, distinct_values_land_in_their_own_field)
     src->http_requests_total = 11;
     src->http_allowed = 12;
     src->http_allowlist_hits = 13;
+    src->http_verified_bot_geo_bypass = 32;
+    src->http_rdns_lookups = 33;
+    src->http_rdns_cache_hits = 34;
+    src->http_rdns_verified = 35;
+    src->http_rdns_failed = 36;
     src->http_blocked[1] = 14;
     src->http_would_block[2] = 15;
     src->http_scanner_path[0] = 16;
@@ -450,6 +455,11 @@ CTEST(stat_snapshot, distinct_values_land_in_their_own_field)
     ASSERT_EQUAL(11, (int) dst->http_requests_total);
     ASSERT_EQUAL(12, (int) dst->http_allowed);
     ASSERT_EQUAL(13, (int) dst->http_allowlist_hits);
+    ASSERT_EQUAL(32, (int) dst->http_verified_bot_geo_bypass);
+    ASSERT_EQUAL(33, (int) dst->http_rdns_lookups);
+    ASSERT_EQUAL(34, (int) dst->http_rdns_cache_hits);
+    ASSERT_EQUAL(35, (int) dst->http_rdns_verified);
+    ASSERT_EQUAL(36, (int) dst->http_rdns_failed);
     ASSERT_EQUAL(14, (int) dst->http_blocked[1]);
     ASSERT_EQUAL(15, (int) dst->http_would_block[2]);
     ASSERT_EQUAL(16, (int) dst->http_scanner_path[0]);

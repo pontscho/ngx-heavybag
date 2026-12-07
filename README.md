@@ -131,7 +131,10 @@ flowchart TB
 │   │   ├── crawler.list            search engines  -> $waf_type=crawler
 │   │   ├── bot.list                social/monitor/HTTP libs -> $waf_type=bot
 │   │   ├── ja4.list                JA4 -> coarse TLS family (spoof signal)
-│   │   └── verified-crawler.list   published crawler CIDRs (fake-bot check)
+│   │   └── verified-crawler.list   crawler CIDR test fixture (fake-bot / verified-bot geo bypass)
+│   ├── tools/                   offline generators / fixture tooling, e.g.
+│   │   ├── regen-ja4-list.py       ja4db CSV -> ja4.list
+│   │   └── regen-verified-crawler.py  published crawler JSON -> waf_verified_bot CIDR list
 │   └── src/
 │       ├── ngx_http_heavybag_module.c  HTTP module glue: directives, phases, merge, $waf_* vars
 │       ├── ngx_http_heavybag.h         shared HTTP types / loc_conf
@@ -313,7 +316,10 @@ variable, independent of `waf` / `waf_bot_block`.
 | `waf_crawler_list` | `<path>` | — | UA signatures for search-engine/archival crawlers → `$waf_type=crawler`. |
 | `waf_bot_list` | `<path>` | — | UA signatures for social/monitor/feed/HTTP-library clients → `$waf_type=bot`. |
 | `waf_fake_bot_block` | `on`\|`off` | `off` | Verify a self-declared crawler really originates from its operator's published IP ranges. When `on`, a request whose `$waf_type` is `crawler`/`ai-crawler` **and** whose class has a `waf_verified_bot` CIDR list configured is blocked **403** when the canonical client IP is **not** inside that list (a fake bot). A class with no list is silently skipped. Independent of `waf_bot_block`; detect-mode-aware (records `would_block[fake_bot]`). See [Verified-bot verification](#verified-bot-fake-bot-verification). |
-| `waf_verified_bot` | `<class> <path>` | — | Load the published CIDR allowlist for one verifiable class. `<class>` is `crawler` or `ai_crawler` (any other token is a config error); `<path>` is a plain CIDR-per-line file. Per class; **hot-reloadable**. Used only when `waf_fake_bot_block` is `on`. |
+| `waf_verified_bot` | `<class> <path>` | — | Load the published CIDR allowlist for one verifiable class. `<class>` is `crawler` or `ai_crawler` (any other token is a config error); `<path>` is a plain CIDR-per-line file (generate it with [`tools/regen-verified-crawler.py`](#generating-the-verified-crawler-list)). Per class; **hot-reloadable**. Used only by `waf_fake_bot_block on` and `waf_geo_whitelist_verified_bot on`. |
+| `waf_geo_whitelist_verified_bot` | `on`\|`off` | `off` | **HTTP only.** Let a *verified* search/AI crawler through a `waf_geo_whitelist` miss: when the reputation verdict is `geo_whitelist` (404), the request is classified `crawler`/`ai-crawler` **and** its canonical client IP is inside that class's `waf_verified_bot` list, the geo-whitelist verdict is lifted (`$waf_reason=verified_bot`, counter `http_verified_bot_geo_bypass`). Lifts **only** that verdict: allowlist/blocklist/flags/ASN/`flag_cc` are decided earlier and still deny, and every later stage (method, rate, spoof, `waf_bot_block`, fake-bot, scanner, args/cookie/referer) still runs and can block. See [Verified crawlers and the geo whitelist](#verified-crawlers-and-the-geo-whitelist). |
+| `waf_verified_bot_rdns` | `<class> <suffix> …` | — | **HTTP only.** Forward-confirmed reverse DNS fallback for `waf_geo_whitelist_verified_bot`, for crawlers that publish no IP list (or when the CIDR check fails): PTR(client IP) must end in one of the suffixes on a label boundary and that hostname's A/AAAA must contain the client IP. `<class>` is `crawler` or `ai_crawler`; a suffix may be written `googlebot.com`, `.googlebot.com` or `googlebot.com.` (all mean the domain and every name below it; case-insensitive; a single label such as `com` is refused, and so is any suffix equal to or below a shared-tenant cloud / hosting zone such as `googleusercontent.com` or `amazonaws.com`). Asynchronous on the core `resolver`, the whole check bounded by one `resolver_timeout`; failure / timeout keeps the 404. A level that sets a class replaces the parent's list for that class; the same class twice at one level is an error. Requires `waf_rdns_cache` and a `resolver` for every server/location it applies to (both checked at config load). See [Forward-confirmed reverse DNS](#forward-confirmed-reverse-dns-waf_verified_bot_rdns). |
+| `waf_rdns_cache` | `zone=<size> [valid=<time>] [invalid=<time>]` | `valid=1h invalid=10m` | **`http` (main) only.** The shared FCrDNS result cache (shm zone `waf_rdns`, min 8 pages; when full, expired then unconfirmed entries are evicted first), keyed by client IP. `valid` = TTL of a confirmed result, `invalid` = TTL of a negative one; DNS errors and timeouts are always cached for a fixed 60 s. `0` disables caching that outcome. Required by `waf_verified_bot_rdns`. |
 | `waf_ja4_list` | `<path>` | — | Load the JA4-fingerprint → coarse-TLS-family table (`<ja4> <family>` per line; family ∈ `chromium`/`firefox`/`safari`/`tool`/`bot`/`unknown`) consumed by [`$waf_ua_is_spoofed`](#descriptive-ua-variables-waf_ua_). **Optional** — when unset the JA4 half of the spoof signal is inert and `$waf_ua_is_spoofed` degrades to the CIDR-only half. Regenerate offline from a ja4db dump (procedure in the shipped `lists/ja4.list` header). Hot-reloadable. |
 | `waf_server_token` | `<string>` | `Apache/2.4.68 (Unix)` | The fake `Server:` token and the error-page fingerprint. |
 | `waf_reason_header` | `on`\|`off` | `off` | Stamp the per-request heavybag verdict token (`$waf_reason`: `none`, `scanner_path`, `args`, `fake_bot`, …) onto the response as `X-WAF-Reason`. **OFF by default — production must not disclose which rule matched** (it aids evasion). Intended for the detect-mode replay/test harness, where it gives per-request verdict attribution on the wire. Independent of `waf` mode (renders `none` when no verdict was resolved). |
@@ -327,7 +333,8 @@ variable, independent of `waf` / `waf_bot_block`.
 | `waf_flag_block … unknown` | *(token)* | off | Also deny a source the geo database has **no record** for. **Off by default:** an unresolvable source passes the reputation stage, which is the deny-list convention — AWS WAF labels such an IP `XX`, which matches no country list; Cloudflare exposes `XX` so you can name it explicitly (`ip.src.country in {"T1" "XX"}`); nginx's own geoip2 leaves it to your `map` default. Absence from the database is a data-freshness gap, not proof of Tor-ness, and it is not attacker-controllable (nobody can remove themselves from the DB). Turn it on only when your traffic is expected to be fully resolvable — **it also denies loopback, RFC1918 and anything else absent from the DB**, so pair it with `waf_allowlist` for your own infrastructure. Whitelist mode (`waf_geo_whitelist`) is fail-closed on its own and ignores this token. |
 | `waf_trusted_proxy` | `<cidr>` | — | Trust `X-Forwarded-For` only from these peers when deriving the canonical client IP. |
 | `waf_blocklist` | `<cidr>` | — | Statically deny this network (→ 403). Repeatable. |
-| `waf_allowlist` | `<cidr>` | — | Allow this network, short-circuiting all reputation checks. Repeatable. |
+| `waf_allowlist` | `<cidr>` | — | Allow this network. Repeatable. With the default `waf_allowlist_scope full` an allowlisted client skips the **whole** pipeline — reputation **and** every later stage (method, rate limit, UA block, fake-bot, spoof, scanner, args/cookie/referer); with `waf_allowlist_scope reputation` it skips only the reputation checks. |
+| `waf_allowlist_scope` | `full`\|`reputation` | `full` | How far a `waf_allowlist` hit short-circuits. `full`: "trusted == trusted", every later stage is skipped and the request is counted as allowed (`http_allowlist_hits`). `reputation`: only the reputation stage is exempted; method / rate / UA / fake-bot / spoof / scanner / signature checks still run (the paranoid posture). Also honoured by the `waf_mail_auth` endpoint (rate stage). HTTP contexts only: the stream head has no such directive and always behaves as `full`. |
 | `waf_rate_zone` | `size=<size>` | — | **`http` (main) only.** Declare the single process-wide per-IP rate-limit shared-memory zone (min 8 pages). One zone, keyed by client IP only, shared by every `waf_rate_limit`/`waf_stream_rate_limit` rule and by the stream + mail heads. Must be declared **before** any `waf_rate_limit`. See [Rate limiting](#rate-limiting-token-bucket). |
 | `waf_rate_limit` | `rate=Nr/s\|Nr/m\|Nr/h [burst=N] [for_geo=CC,…]` | — | Per-IP token-bucket limit; over the limit → **429**. `rate` is the steady refill, `burst` the bucket capacity (default = one period's worth). Repeatable: at most **one default** rule (no `for_geo`) plus any number of country-scoped `for_geo` overrides. Detect-mode-aware (`would_block[rate_limit]`). Requires `waf_rate_zone`. |
 | `waf_mail_auth` | *(none)* | — | Turn this `location` into the `ngx_mail` `auth_http` endpoint. |
@@ -446,7 +453,7 @@ published range.
 
 The check is **fully stateless**: no reverse/forward DNS, no per-IP cache, no
 request-path I/O. The published ranges are downloaded **offline** (a cron job
-converts e.g. Google's `common-crawlers.json` (renamed upstream from `googlebot.json` on 2026-03-31: `https://developers.google.com/static/crawling/ipranges/common-crawlers.json`) into a plain CIDR list) and loaded once
+converts e.g. Google's `common-crawlers.json` (renamed upstream from `googlebot.json` on 2026-03-31: `https://developers.google.com/static/crawling/ipranges/common-crawlers.json`) into a plain CIDR list — see [Generating the verified-crawler list](#generating-the-verified-crawler-list)) and loaded once
 at config time, then matched with nginx's built-in `ngx_cidr_match`. It runs
 *after* the `waf_bot_block` UA gate and *before* the scanner-path scan.
 
@@ -476,10 +483,13 @@ offline cron's job, never heavybag's.
 - **Staged rollout:** run a newly-added class under `waf detect` first — it
   records `would_block[fake_bot]` without blocking, so you can prove the list is
   complete before enforcing.
-- **`waf_allowlist` does *not* exempt a fake bot.** The allowlist short-circuits
-  the reputation head only; an allowlisted IP that sends `User-Agent: Googlebot`
-  from outside the verified range is still 403'd. Allowlist governs *who*, this
-  check governs *UA honesty* — they are orthogonal.
+- **`waf_allowlist` and fake bots depend on `waf_allowlist_scope`.** With the
+  default `full` scope an allowlisted IP skips **every** later stage, the
+  fake-bot check included — an allowlisted IP sending `User-Agent: Googlebot`
+  from outside the verified range is **allowed**. Only with
+  `waf_allowlist_scope reputation` does the allowlist exempt the reputation
+  stage alone, so that request is still 403'd (allowlist governs *who*, this
+  check governs *UA honesty*). Pick `reputation` if you want the two orthogonal.
 - **XFF is load-bearing here.** Because this now gates an **allow** decision on
   the client IP, the canonical IP must be trustworthy: it is XFF-derived only
   when the connection peer is in [`waf_trusted_proxy`](#configuration) (recursive
@@ -492,6 +502,189 @@ offline cron's job, never heavybag's.
   `User-Agent: GPTBot` spam forces the full scan — an accepted, opt-in trade-off;
   revisit only if a list grows past a few hundred CIDRs.
 
+#### Verified crawlers and the geo whitelist
+
+`waf_geo_whitelist` hides the site (404) from every country not on the list —
+including the search engines you want to be indexed by, whose crawlers mostly
+originate from US ranges. `waf_geo_whitelist_verified_bot on` (**HTTP only**,
+default `off`) lets a **verified** crawler through:
+
+```nginx
+waf_geo_whitelist               HU AT DE;
+waf_crawler_list                /etc/nginx/lists/crawler.list;
+waf_verified_bot                crawler /etc/nginx/lists/verified-crawler.list;
+waf_geo_whitelist_verified_bot  on;
+```
+
+- **What is lifted.** Only the `geo_whitelist` verdict (country not on the list,
+  or no geo record). Allowlist, blocklist, network flags, `waf_asn_block` and the
+  special-source codes (`flag_cc`: A1/A2/A3/T1/XD) are decided **before** the
+  whitelist step and still deny. A no-record miss is *not* lifted when
+  `waf_flag_block unknown` is set (you asked to deny unresolvable sources).
+- **Who qualifies.** The request must classify as `crawler` / `ai-crawler`
+  (`$waf_type`) **and** its canonical client IP must be inside **that class's**
+  `waf_verified_bot` list. A browser UA from a Google range, or a Googlebot UA
+  from anywhere else, still gets the 404. The UA is classified once per request
+  (the same result feeds `$waf_type` and the later stages).
+- **Class-level, not vendor-level.** The CIDR match is per class: if Google and
+  Bing ranges share one `crawler` list, a `Googlebot` UA from a Bing range
+  passes. Use separate classes (e.g. AI crawlers under `ai_crawler`) if that
+  distinction matters.
+- **Later stages still apply.** The lifted request continues through method,
+  rate limit, spoof, `waf_bot_block`, fake-bot, scanner path and the
+  args/cookie/referer signatures; any of them can still block it, and the
+  block's reason replaces `verified_bot`.
+- **Observability.** An allowed request renders `$waf_reason=verified_bot`; every
+  lifted geo verdict bumps `http_verified_bot_geo_bypass` (plain) /
+  `http.verified_bot_geo_bypass` (json) /
+  `heavybag_http_verified_bot_geo_bypass_total` (prometheus). The counter is
+  bumped where the verdict is lifted, so it also counts a lifted request that a
+  later stage then blocks. In `detect` mode a lifted request records no
+  `would_block[geo_whitelist]`.
+- **Trust.** Same XFF rule as fake-bot verification: the canonical IP is only as
+  trustworthy as your `waf_trusted_proxy` list.
+- **Scope.** The HTTP request path only — the stream head and the
+  `waf_mail_auth` endpoint never apply it.
+
+##### Forward-confirmed reverse DNS (`waf_verified_bot_rdns`)
+
+Some crawlers publish no IP list; their operators document **forward-confirmed
+reverse DNS** (FCrDNS) as the verification method instead. Google and Bing do
+both. `waf_verified_bot_rdns` adds it as a fallback to the lift above:
+
+```nginx
+http {
+    resolver          127.0.0.53 valid=300s;   # your local caching resolver
+    resolver_timeout  2s;                      # = worst-case suspend per request
+    waf_rdns_cache    zone=10m valid=1h invalid=10m;
+
+    server {
+        waf_geo_whitelist               HU AT DE;
+        waf_crawler_list                /etc/nginx/lists/crawler.list;
+        waf_verified_bot                crawler /etc/nginx/lists/verified-crawler.list;
+        # Google: googlebot.com (Googlebot), google.com (special-case crawlers);
+        # Bing: search.msn.com
+        waf_verified_bot_rdns           crawler googlebot.com google.com search.msn.com;
+        waf_geo_whitelist_verified_bot  on;
+    }
+}
+```
+
+> **Only use zones the crawler operator alone controls.** A suffix is a
+> security boundary: anybody who can get a forward-confirming PTR record under
+> it is "verified". Shared hosting / cloud zones hand that to every tenant —
+> e.g. *every* Google Compute Engine VM has a PTR under
+> `bc.googleusercontent.com` that forward-confirms, so listing
+> `googleusercontent.com` would let any GCE customer bypass the geo whitelist
+> with a Googlebot UA. Never use suffixes of shared-tenant zones such as
+> `googleusercontent.com`, `amazonaws.com`, `cloudfront.net`,
+> `cloudapp.azure.com` / `cloudapp.net` / `azurewebsites.net`, `appspot.com`,
+> `herokuapp.com`, `linodeusercontent.com`, `digitaloceanspaces.com`,
+> `vultrusercontent.com`; the module refuses those (and any name below them) at
+> config load. Use the operators' documented crawler zones: `googlebot.com` and
+> `google.com` for Google (per Google's crawler-verification documentation),
+> `search.msn.com` for Bing.
+
+- **When it runs.** Exactly the same gate as the CIDR lift (`waf_geo_whitelist_verified_bot on`,
+  verdict `geo_whitelist`, the `waf_flag_block unknown` exclusion, UA classified
+  `crawler` / `ai-crawler`), and only when the CIDR check did not already lift it
+  (no list for the class, or the IP is outside it) **and** the class has
+  suffixes. A browser UA never triggers a DNS query.
+- **The check.** (1) PTR of the canonical client IP → hostname (lower-cased,
+  trailing dot dropped; a name with bytes outside `[a-z0-9._-]` is rejected).
+  (2) The hostname must end in one of the class's suffixes **on a label
+  boundary**: `googlebot.com` matches `googlebot.com` and `crawl-1.googlebot.com`,
+  never `evilgooglebot.com` or `googlebot.com.example`. Otherwise no forward query
+  is sent. (3) A/AAAA of that hostname must contain **exactly** the client IP.
+  Success lifts the verdict exactly like the CIDR path (`$waf_reason=verified_bot`,
+  `http_verified_bot_geo_bypass`, every later stage still runs). A PTR that matches
+  a suffix but does not map back to the client (the classic spoofed-PTR attempt)
+  is logged once at `info`: `rdns forward-confirm failed: <ip> has PTR "<name>" …`.
+- **Never fails open.** NXDOMAIN, a non-matching name, a forward mismatch, SERVFAIL,
+  a timeout or no resolver answer all leave the `geo_whitelist` 404 standing.
+- **Asynchronous.** The worker never blocks: on a cache miss the request is
+  suspended in PREACCESS while nginx's own resolver runs the PTR and then the
+  forward lookup, and resumed afterwards (the resumed pass is not counted
+  twice). If the client disconnects mid-lookup the pending resolver query is
+  cancelled with the request; if the request is internally redirected while
+  the lookup runs (e.g. `post_action` after a client abort), the late answer is
+  dropped without touching the redirected request. The PTR and the forward
+  lookup share **one** deadline: the forward step only gets what the PTR step
+  left of `resolver_timeout` (none left → not verified), so the worst-case
+  suspend of the **first** request from a new address is `resolver_timeout`.
+  Keep it short in locations using rDNS — 2–5 s is plenty for a local caching
+  resolver. At most 256 lookups per worker run concurrently; beyond that a
+  request is simply not verified (counted as failed).
+- **Resolver.** Uses the core `resolver` / `resolver_timeout` of the location.
+  A location where `waf_verified_bot_rdns` applies but no `resolver` is
+  configured is a config error (nginx's implicit dummy resolver could never
+  answer). Point it at a local caching resolver. IPv6 clients need the resolver's
+  AAAA lookups (`ipv6=on`, the default).
+- **Cache.** `waf_rdns_cache` (http{} only, required) is shared by all workers and
+  keyed by client IP; it stores the PTR hostname with the outcome, so the suffix
+  check is re-applied per location / class when an entry is read. A confirmed
+  result lives `valid` (default 1h), a negative one `invalid` (default 10m),
+  errors and timeouts a fixed 60s. When the zone is full, expired entries are
+  evicted first, then unconfirmed / negative / error entries from the least
+  recently used end (bounded scan); a confirmed entry is only ever displaced by
+  another confirmed one — so an attacker rotating through many addresses (e.g.
+  an IPv6 /64) cannot flush genuine crawlers' verdicts out of the cache.
+  Internal redirects reuse it (the request context is reset there, the cache is
+  not).
+- **DNS load and DoS bounds.** Every *new* address that claims a crawler UA and
+  fails the CIDR check costs up to two queries (PTR, then A — plus AAAA with
+  `ipv6=on`); repeats from that address are answered from the cache until the
+  TTL runs out, so the negative cache bounds what a single source can generate.
+  An attacker with many addresses (a botnet, or one IPv6 /64) can still force
+  one PTR per address per `invalid` period and, by keeping up to 256 lookups in
+  flight per worker, exhaust the concurrency cap: while it is full, further
+  crawlers that rely on rDNS alone are simply not verified (their `geo_whitelist`
+  404 stands — fail closed). Crawlers matched by a `waf_verified_bot` CIDR list
+  are unaffected, since the CIDR check runs first and needs no DNS. So prefer the
+  operators' published CIDR lists (see below) and use rDNS only for crawlers
+  that publish none; keep the resolver local and caching. A PTR that matches a
+  suffix but fails the forward confirmation is logged at `info` (visible only
+  with `error_log … info`).
+- **Counters.** `http_rdns_lookups` (PTR lookups started), `http_rdns_cache_hits`
+  (decisions answered from the cache), `http_rdns_verified` / `http_rdns_failed`
+  (outcomes of fresh lookups; failed includes timeouts, errors and requests over
+  the concurrency cap). JSON `http.rdns_*`, Prometheus
+  `heavybag_http_rdns_*_total`. Like every other `http_*` counter they are
+  bumped once per client request: an internal-redirect hop still verifies
+  (cache or a fresh lookup) but does not count.
+
+#### Generating the verified-crawler list
+
+[`modules/ngx_http_heavybag/tools/regen-verified-crawler.py`](modules/ngx_http_heavybag/tools/regen-verified-crawler.py)
+(python3, stdlib only) converts the operators' published range JSON into the
+plain CIDR file `waf_verified_bot` loads. Defaults to Google's
+`https://developers.google.com/static/crawling/ipranges/common-crawlers.json`;
+`--bing` adds `https://www.bing.com/toolbox/bingbot.json`; `--url` replaces the
+defaults (a host other than those two also needs `--allow-host`); `--input FILE`
+(repeatable) reads pre-downloaded files with no network access.
+
+```sh
+# cron: refresh, then reload only if the list was written
+python3 modules/ngx_http_heavybag/tools/regen-verified-crawler.py --bing \
+    --output /etc/nginx/lists/verified-crawler.list && nginx -s reload
+```
+
+Every prefix is validated (`ipaddress`, strict, family must match its key) and
+may be no broader than `--max-v4-prefix` (default `/16`) / `--max-v6-prefix`
+(default `/32`) — a hijacked or broken source can never smuggle in `0.0.0.0/0`,
+`::/0` or a `/1`. Fetches are pinned to the default source hosts
+(`developers.google.com`, `www.bing.com`): a `--url` on any other host, and any
+redirect to another host or to plain HTTP, is refused unless that host is named
+with `--allow-host HOST`. The
+set is de-duplicated and sorted IPv4 then IPv6, and the file gets a header with
+the sources, their `creationTime` and the generation time. It is **fail-closed**:
+a malformed document or prefix, a too-broad prefix, a refused host, an empty
+result, or fewer than `--min` prefixes
+(default 50) aborts with exit 1 and leaves the existing list untouched; a good
+result is written to a temp file and renamed into place atomically. Do not commit
+a generated list into `lists/` — `lists/verified-crawler.list` is the test
+fixture.
+
 ### Verdict variables (`$waf_country`, `$waf_reason`)
 
 Two further `NOCACHEABLE` log variables sit alongside `$waf_type`, sharing the
@@ -503,7 +696,7 @@ all active):
 |---|---|
 | `$waf_country` | The client's ISO-3166 two-letter geo country (or an IPFire special A1/A2/A3/T1/XD). Resolves to *not found* (`-` in logs) when no geo record exists or `waf_geo_db` is unset. |
 | `$waf_asn` | The client's autonomous-system number (decimal) from the geo DB. *Not found* (`-`) when `asn==0`, no record, or `waf_geo_db` is unset. Shares the per-request geo lookup, so it costs no extra DB hit. |
-| `$waf_reason` | The verdict token: `none` (allowed), `allowlist`, `blocklist`, `geo`, `geo_whitelist`, `flag`, `scanner_ua`, `empty_ua`, `scanner_path`, `asn`, `method`, `args`, `cookie`, `referer`, `fake_bot`, `rate_limit`. In `detect` mode it carries the *would-be* reason. |
+| `$waf_reason` | The verdict token: `none` (allowed), `allowlist`, `blocklist`, `geo`, `geo_whitelist`, `flag`, `scanner_ua`, `empty_ua`, `scanner_path`, `asn`, `method`, `args`, `cookie`, `referer`, `fake_bot`, `rate_limit`, `spoof`, `verified_bot`. `allowlist` and `verified_bot` are **allow** tokens (an allowlist hit; a geo-whitelist miss lifted for a verified crawler by `waf_geo_whitelist_verified_bot`), like `none`. In `detect` mode it carries the *would-be* reason. |
 | `$waf_ja4_hash` | The [JA4](https://github.com/FoxIO-LLC/ja4) TLS client fingerprint (`t13d1516h2_…_…`), computed at the TLS handshake. **Observability only — never blocks.** *Not found* on plain HTTP / non-TLS. Works for TCP-TLS (HTTP/1.1, H2) and QUIC/H3 (the `q…` form). |
 
 ```nginx
@@ -647,6 +840,13 @@ flowchart TB
 The flag / ASN / special-source-CC steps run **before** the country decision
 and apply in **both** modes, so a flagged or blocklisted source is denied even
 from an otherwise-whitelisted country.
+
+On the HTTP head, `waf_geo_whitelist_verified_bot on` can lift a
+`geo not whitelisted` 404 (either branch) for a CIDR-verified crawler, after
+this whole order has run — see
+[Verified crawlers and the geo whitelist](#verified-crawlers-and-the-geo-whitelist).
+The shared reputation order above is unchanged, and the stream / mail heads
+never lift it.
 
 The code split is deliberate: **403** for an explicit deny (blocklist / flag /
 geo-block), **404** for a whitelist miss — hide the resource so the client
@@ -843,7 +1043,7 @@ same reputation/geo semantics as the HTTP head:
 | `waf_geo_whitelist` | `<CC> …` | Allow only these countries (and known IPs); else dropped. Wins over `waf_geo_block`. |
 | `waf_flag_block` | `<flag> …` | Block by libloc network flag (`anycast`, `anonymous-proxy`, …), plus the `unknown` pseudo-flag. Same semantics as the HTTP head, including the **one policy unit** override rule and the off-by-default `unknown` token — see the [HTTP directive table](#directives). |
 | `waf_blocklist` | `<cidr>` | Statically deny this network. Repeatable. |
-| `waf_allowlist` | `<cidr>` | Allow this network, short-circuiting reputation — including the L4 rate limit below, with `waf_allowlist_scope full` (the default). Repeatable. |
+| `waf_allowlist` | `<cidr>` | Allow this network, short-circuiting reputation — including the L4 rate limit below. The stream head has no `waf_allowlist_scope` directive and always applies the `full` scope. Repeatable. |
 | `waf_stream_rate_limit` | `rate=Nr/s\|Nr/m\|Nr/h [burst=N] [for_geo=CC,…]` | Per-IP token-bucket limit at L4; over the limit → connection dropped. Same syntax/semantics as the HTTP `waf_rate_limit`; **the backing zone is the HTTP head's `waf_rate_zone`**, so a `waf_rate_zone` must be declared in `http{}` (if absent the check fail-opens). Detect-mode-aware (`stream_would_block[rate_limit]`). |
 
 There is no UA / scanner / spoofing in the stream head — L4 has no headers or
@@ -990,7 +1190,12 @@ heavybag_country_blocked_total{country="CN"} 904
 ```
 
 What is tracked: global HTTP verdict counters (requests / allowed / allowlist
-hits / blocked-per-reason), the **`would_block`-per-reason** counters bumped by
+hits / verified-crawler geo-whitelist bypasses (`http_verified_bot_geo_bypass`,
+json `http.verified_bot_geo_bypass`, `heavybag_http_verified_bot_geo_bypass_total`) /
+blocked-per-reason), the forward-confirmed reverse DNS operation counters
+(`http_rdns_lookups` / `http_rdns_cache_hits` / `http_rdns_verified` /
+`http_rdns_failed`, json `http.rdns_*`, `heavybag_http_rdns_*_total`; see
+[Forward-confirmed reverse DNS](#forward-confirmed-reverse-dns-waf_verified_bot_rdns)), the **`would_block`-per-reason** counters bumped by
 `detect` mode (`http_would_block_*` / `heavybag_http_would_block_total{reason=…}`),
 the scanner-path 404/403/444 split, response-code
 counters, the `$waf_type` UA distribution, the descriptive **`$waf_ua_category` distribution** (`http_ua_cat_*` / `heavybag_ua_cat_total{category=…}`) and the **`$waf_ua_is_spoofed` count** (`http_ua_spoofed` / `heavybag_ua_spoofed_total`), the per-flag breakdown, a bounded
@@ -1120,6 +1325,10 @@ matching, the UA parser, JA4, the rate limiter, geo, and the status endpoint.
 ctest --test-dir build                                       # 14 suites of record
 bash modules/ngx_http_heavybag/tests/unit/run-unit-tests.sh  # the raw unit runner
 ```
+
+The same runner also executes the offline test of
+`tools/regen-verified-crawler.py` (`tests/unit/test-regen-verified-crawler.py`,
+fixture JSON only, no network) when `python3` is available.
 
 <details>
 <summary><b>Line + branch coverage (gcov, reachable-100%)</b></summary>

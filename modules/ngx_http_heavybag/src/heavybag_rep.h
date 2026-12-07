@@ -144,6 +144,15 @@ typedef enum {
     HEAVYBAG_REASON_FAKE_BOT,       /* claimed crawler outside published CIDR (403) */
     HEAVYBAG_REASON_RATE_LIMIT,     /* per-IP token-bucket over limit (429)         */
     HEAVYBAG_REASON_SPOOF,          /* UA<->TLS (JA4) fingerprint mismatch (403)    */
+    /*
+     * ALLOWED reason (like ALLOWLIST, never a block): a geo-whitelist verdict
+     * lifted for a CIDR-verified crawler (waf_geo_whitelist_verified_bot, HTTP
+     * only). Set by the PREACCESS handler, never by reputation_check(), so the
+     * stream / mail heads cannot produce it; its blocked / would_block / denied
+     * slots exist only because every per-reason array is HEAVYBAG_REASON_MAX
+     * wide, and stay 0.
+     */
+    HEAVYBAG_REASON_VERIFIED_BOT,
     HEAVYBAG_REASON_MAX
 } ngx_http_heavybag_reason_e;
 

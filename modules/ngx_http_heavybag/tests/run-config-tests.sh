@@ -262,6 +262,156 @@ EOF
 expect_reject "V19 waf_verified_bot unknown class refused" "$C" "unknown class"
 
 http_conf <<EOF
+server { listen 127.0.0.1:28600; waf on; waf_geo_whitelist_verified_bot maybe; location / { return 204; } }
+EOF
+expect_reject "V19b waf_geo_whitelist_verified_bot non-flag value refused" "$C" "invalid value"
+
+http_conf <<EOF
+waf_geo_whitelist_verified_bot on;
+server { listen 127.0.0.1:28600; waf on; waf_geo_whitelist_verified_bot off; location / { waf_geo_whitelist_verified_bot on; return 204; } }
+EOF
+expect_accept "V19c waf_geo_whitelist_verified_bot accepted at http/server/location" "$C"
+
+# --- waf_verified_bot_rdns / waf_rdns_cache (FCrDNS fallback) ---------------
+# 127.0.0.1:53 is only a parse-time address: nginx -t never sends a query.
+http_conf <<EOF
+resolver 127.0.0.1:53 ipv6=off;
+waf_rdns_cache zone=1m valid=30m invalid=5m;
+waf_verified_bot_rdns crawler .googlebot.com google.com. search.msn.com;
+server { listen 127.0.0.1:28600; waf on;
+  waf_verified_bot_rdns ai_crawler openai.com;
+  location / { waf_verified_bot_rdns crawler googlebot.com; return 204; } }
+EOF
+expect_accept "V19d waf_verified_bot_rdns + waf_rdns_cache + resolver accepted (http/server/location)" "$C"
+
+http_conf <<EOF
+waf_verified_bot_rdns crawler googlebot.com;
+resolver 127.0.0.1:53;
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; waf on; location / { return 204; } }
+EOF
+expect_accept "V19e directive order free: rdns before waf_rdns_cache / resolver accepted" "$C"
+
+http_conf <<EOF
+resolver 127.0.0.1:53;
+server { listen 127.0.0.1:28600; waf on; waf_verified_bot_rdns crawler googlebot.com; location / { return 204; } }
+EOF
+expect_reject "V19f waf_verified_bot_rdns without waf_rdns_cache refused" "$C" "requires .waf_rdns_cache"
+
+http_conf <<EOF
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; waf on; waf_verified_bot_rdns crawler googlebot.com; location / { return 204; } }
+EOF
+expect_reject "V19g waf_verified_bot_rdns without a resolver refused" "$C" "requires a .resolver"
+
+http_conf <<EOF
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; waf on; location / { resolver 127.0.0.1:53; }
+  location /x { waf_verified_bot_rdns crawler googlebot.com; return 204; } }
+EOF
+expect_reject "V19h rdns in a location whose resolver is only in a sibling refused" "$C" "requires a .resolver"
+
+http_conf <<EOF
+resolver 127.0.0.1:53;
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; waf on; waf_verified_bot_rdns spider googlebot.com; location / { return 204; } }
+EOF
+expect_reject "V19i waf_verified_bot_rdns unknown class refused" "$C" "waf_verified_bot_rdns: unknown class"
+
+http_conf <<EOF
+resolver 127.0.0.1:53;
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; waf on; waf_verified_bot_rdns crawler googlebot.com; waf_verified_bot_rdns crawler search.msn.com; location / { return 204; } }
+EOF
+expect_reject "V19j duplicate waf_verified_bot_rdns class at one level refused" "$C" "waf_verified_bot_rdns.*is duplicate"
+
+http_conf <<EOF
+resolver 127.0.0.1:53;
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; waf on; waf_verified_bot_rdns crawler googlebot.com; waf_verified_bot_rdns ai_crawler openai.com; location / { return 204; } }
+EOF
+expect_accept "V19k both classes at one level accepted" "$C"
+
+http_conf <<EOF
+resolver 127.0.0.1:53;
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; waf on; waf_verified_bot_rdns crawler com; location / { return 204; } }
+EOF
+expect_reject "V19l single-label suffix refused" "$C" "single label"
+
+http_conf <<EOF
+resolver 127.0.0.1:53;
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; waf on; waf_verified_bot_rdns crawler googlebot..com; location / { return 204; } }
+EOF
+expect_reject "V19m empty-label suffix refused" "$C" "invalid suffix"
+
+http_conf <<EOF
+resolver 127.0.0.1:53;
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; waf on; waf_verified_bot_rdns crawler; location / { return 204; } }
+EOF
+expect_reject "V19n waf_verified_bot_rdns class without a suffix refused" "$C" "invalid number of arguments"
+
+http_conf <<EOF
+waf_rdns_cache valid=1h;
+server { listen 127.0.0.1:28600; location / { return 204; } }
+EOF
+expect_reject "V19o waf_rdns_cache without zone= refused" "$C" "zone=<size>. is required"
+
+http_conf <<EOF
+waf_rdns_cache zone=1m bogus=1;
+server { listen 127.0.0.1:28600; location / { return 204; } }
+EOF
+expect_reject "V19p waf_rdns_cache unknown parameter refused" "$C" "waf_rdns_cache: invalid parameter"
+
+http_conf <<EOF
+waf_rdns_cache zone=1m valid=forever;
+server { listen 127.0.0.1:28600; location / { return 204; } }
+EOF
+expect_reject "V19q waf_rdns_cache bad valid= time refused" "$C" "waf_rdns_cache: invalid time"
+
+http_conf <<EOF
+waf_rdns_cache zone=1k;
+server { listen 127.0.0.1:28600; location / { return 204; } }
+EOF
+expect_reject "V19r waf_rdns_cache too-small zone refused" "$C" "too-small zone"
+
+http_conf <<EOF
+waf_rdns_cache zone=1m;
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; location / { return 204; } }
+EOF
+expect_reject "V19s duplicate waf_rdns_cache refused" "$C" "waf_rdns_cache.*is duplicate"
+
+http_conf <<EOF
+server { listen 127.0.0.1:28600; waf_rdns_cache zone=1m; location / { return 204; } }
+EOF
+expect_reject "V19t waf_rdns_cache outside http{} main refused" "$C" "waf_rdns_cache.*not allowed here"
+
+# shared-tenant zones: any cloud / hosting customer gets a forward-confirming
+# PTR there (every GCE VM: *.bc.googleusercontent.com) -> full bypass; refused
+# when the suffix equals or lies below one, on a label boundary only.
+for sfx in googleusercontent.com bc.googleusercontent.com .GoogleUserContent.COM. \
+           compute.amazonaws.com ec2-1-2-3-4.compute-1.amazonaws.com cloudapp.azure.com \
+           x.cloudapp.net azurewebsites.net cloudfront.net appspot.com herokuapp.com \
+           linodeusercontent.com digitaloceanspaces.com vultrusercontent.com; do
+http_conf <<EOF
+resolver 127.0.0.1:53;
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; waf on; waf_verified_bot_rdns crawler googlebot.com $sfx; location / { return 204; } }
+EOF
+expect_reject "V19u shared-tenant rdns suffix \"$sfx\" refused" "$C" "inside the shared-tenant zone"
+done
+
+http_conf <<EOF
+resolver 127.0.0.1:53;
+waf_rdns_cache zone=1m;
+server { listen 127.0.0.1:28600; waf on; waf_verified_bot_rdns crawler notgoogleusercontent.com myamazonaws.com; location / { return 204; } }
+EOF
+expect_accept "V19v shared-tenant match is label-bounded (notgoogleusercontent.com accepted)" "$C"
+
+http_conf <<EOF
 server { listen 127.0.0.1:28600; waf on; waf_flag_block bogusflag; location / { return 204; } }
 EOF
 expect_reject "V20 waf_flag_block unknown token refused" "$C" "unknown waf_flag_block value"

@@ -113,6 +113,20 @@ typedef struct {
     ngx_array_t                   *verified_bot_cidrs[HEAVYBAG_UA_LIST_MAX];
     ngx_str_t                      verified_bot_list[HEAVYBAG_UA_LIST_MAX];
     ngx_flag_t                     fake_bot_block; /* waf_fake_bot_block on|off */
+
+    /* waf_geo_whitelist_verified_bot on|off (HTTP only, default off): lift a
+     * GEO_WHITELIST reputation verdict -- and only that one -- for a request
+     * classified crawler / ai_crawler whose canonical client IP is inside that
+     * class's verified_bot_cidrs[] list. Every later PREACCESS stage still runs;
+     * an allowed request renders $waf_reason=verified_bot. */
+    ngx_flag_t                     geo_whitelist_verified_bot;
+
+    /* waf_verified_bot_rdns <class> <suffix>...: forward-confirmed reverse DNS
+     * fallback for that lift when the class's CIDR check fails. One array of
+     * normalized (lower-case, no leading / trailing dot) ngx_str_t suffixes per
+     * verifiable class; NULL = unset at this level (inherit), and a level that
+     * sets a class replaces the parent's list for that class. */
+    ngx_array_t                   *rdns_suffixes[HEAVYBAG_UA_LIST_MAX];
     ngx_flag_t                     spoof_block;  /* waf_spoof_block on|off (UA<->JA4) */
     ngx_flag_t                     mail_failopen; /* waf_mail_failopen on|off (SMTP auth) */
 
@@ -206,7 +220,27 @@ typedef struct {
      * redirects and a server-off / location-on split that skip POST_READ. */
     unsigned                    spoof_evaluated:1;
     unsigned                    is_spoofed:1;
+
+    /* forward-confirmed reverse DNS (waf_verified_bot_rdns). rdns_state is the
+     * re-entry latch: the PREACCESS handler suspends with NGX_AGAIN while a
+     * lookup is PENDING and is re-run by ngx_http_core_run_phases once it is
+     * DONE -- the re-run must neither re-count the request nor re-resolve.
+     * Everything the lookup itself needs (resolver ctx, address, PTR name,
+     * deadline, pending-cap slot) lives in a job object owned by the request
+     * pool, NOT in this ctx: an internal redirect zeroes r->ctx while the
+     * lookup may still be running, and the resolver handlers then find the
+     * job orphaned (see ngx_http_heavybag_rdns_owned) instead of writing into
+     * a NULL or foreign ctx. rdns_job is the job this ctx started (NULL when
+     * none is pending). */
+    unsigned                    rdns_state:2;    /* HEAVYBAG_RDNS_STATE_*     */
+    unsigned                    rdns_verified:1; /* valid iff state == DONE   */
+    struct ngx_http_heavybag_rdns_job_s  *rdns_job;
 } ngx_http_heavybag_ctx_t;
+
+
+#define HEAVYBAG_RDNS_STATE_NONE     0
+#define HEAVYBAG_RDNS_STATE_PENDING  1
+#define HEAVYBAG_RDNS_STATE_DONE     2
 
 
 /*

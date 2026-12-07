@@ -44,7 +44,7 @@ typedef uintptr_t      ngx_uint_t;
 typedef uint64_t       ngx_atomic_t;
 typedef uint64_t       ngx_atomic_uint_t;
 
-#define HEAVYBAG_REASON_MAX  17
+#define HEAVYBAG_REASON_MAX  18
 #define HEAVYBAG_ACTION_MAX  3
 #define HEAVYBAG_UA_MAX      16
 #define HEAVYBAG_CAT_MAX     8
@@ -106,6 +106,15 @@ typedef struct {
     ngx_atomic_t  http_requests_total;
     ngx_atomic_t  http_allowed;
     ngx_atomic_t  http_allowlist_hits;
+    ngx_atomic_t  http_verified_bot_geo_bypass;  /* geo-whitelist verdicts lifted
+                                                  * for a CIDR-verified crawler */
+    /* forward-confirmed reverse DNS (waf_verified_bot_rdns): DNS operation
+     * counters, bumped per lookup / cache decision (not per client request) */
+    ngx_atomic_t  http_rdns_lookups;     /* PTR lookups started (cache miss)  */
+    ngx_atomic_t  http_rdns_cache_hits;  /* decisions served from the cache   */
+    ngx_atomic_t  http_rdns_verified;    /* fresh lookups: FCrDNS confirmed   */
+    ngx_atomic_t  http_rdns_failed;      /* fresh lookups: negative / error /
+                                          * timeout / over the pending cap    */
     ngx_atomic_t  http_blocked[HEAVYBAG_REASON_MAX];
     ngx_atomic_t  http_would_block[HEAVYBAG_REASON_MAX];  /* detect-mode: would block */
     ngx_atomic_t  http_scanner_path[HEAVYBAG_ACTION_MAX]; /* 404 / 403 / 444     */
@@ -170,6 +179,7 @@ typedef struct {
 typedef struct {
     ngx_shm_zone_t  *stat_zone;
     ngx_shm_zone_t  *rate_zone;   /* per-IP rate-limit zone (waf_rate_zone) */
+    ngx_shm_zone_t  *rdns_zone;   /* FCrDNS result cache (waf_rdns_cache)   */
     ngx_uint_t       nvhosts;
 } ngx_http_heavybag_main_conf_t;
 

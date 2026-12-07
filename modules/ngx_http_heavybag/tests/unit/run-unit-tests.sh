@@ -12,6 +12,8 @@
 #   test-rate.c               -> token-bucket core   (no extra libs)
 #   test-geo.c                -> geo radix-trie core (no extra libs)
 #   test-match.c              -> scanner/match core  (needs -lpcre2-8, real engine)
+#   test-regen-verified-crawler.py -> tools/regen-verified-crawler.py (python3,
+#                                offline --input fixtures; skipped w/o python3)
 #
 # Usage:  bash run-unit-tests.sh [suite[:test]]
 # Exit 0 = all tests in all binaries passed.
@@ -161,6 +163,18 @@ if "$CC" -DHEAVYBAG_MATCH_UNIT_TEST -DHEAVYBAG_MATCH_FORCE_PCRE1 $COMMON $COV $S
     env $SAN_RUN "$BIN_MATCHP1" "$@" || rc=1
 else
     echo "match PCRE1 unit test COMPILE FAILED"; rc=1
+fi
+
+# ---- offline tool: tools/regen-verified-crawler.py (python3 stdlib) ------
+# --input fixture JSON only, never the network. A host without python3 skips
+# this block (the C suites above stay the gate); a present python3 that fails
+# the tests fails the run. Suite filter args ("$@") are for the ctest binaries
+# and are not forwarded.
+if command -v python3 >/dev/null 2>&1; then
+    echo "== tool: regen-verified-crawler.py =="
+    python3 -I "$DIR/test-regen-verified-crawler.py" || rc=1
+else
+    echo "== tool: regen-verified-crawler.py == SKIPPED (python3 not found)"
 fi
 
 # ---- rate-limit CAS contention stress (TSan; opt-in HEAVYBAG_TSAN=1) ------

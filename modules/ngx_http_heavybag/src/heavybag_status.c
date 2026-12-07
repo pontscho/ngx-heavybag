@@ -131,6 +131,11 @@ ngx_http_heavybag_stat_snapshot(ngx_http_heavybag_stat_shm_t *dst,
     dst->http_requests_total = sh->http_requests_total;
     dst->http_allowed = sh->http_allowed;
     dst->http_allowlist_hits = sh->http_allowlist_hits;
+    dst->http_verified_bot_geo_bypass = sh->http_verified_bot_geo_bypass;
+    dst->http_rdns_lookups = sh->http_rdns_lookups;
+    dst->http_rdns_cache_hits = sh->http_rdns_cache_hits;
+    dst->http_rdns_verified = sh->http_rdns_verified;
+    dst->http_rdns_failed = sh->http_rdns_failed;
 
     for (i = 0; i < HEAVYBAG_REASON_MAX; i++) {
         dst->http_blocked[i] = sh->http_blocked[i];
@@ -412,10 +417,20 @@ ngx_http_heavybag_status_plain(u_char *p, u_char *last,
     p = ngx_snprintf(p, last - p,
                      "http_requests_total %uA\n"
                      "http_allowed %uA\n"
-                     "http_allowlist_hits %uA\n",
+                     "http_allowlist_hits %uA\n"
+                     "http_verified_bot_geo_bypass %uA\n"
+                     "http_rdns_lookups %uA\n"
+                     "http_rdns_cache_hits %uA\n"
+                     "http_rdns_verified %uA\n"
+                     "http_rdns_failed %uA\n",
                      (ngx_atomic_uint_t) snap->http_requests_total,
                      (ngx_atomic_uint_t) snap->http_allowed,
-                     (ngx_atomic_uint_t) snap->http_allowlist_hits);
+                     (ngx_atomic_uint_t) snap->http_allowlist_hits,
+                     (ngx_atomic_uint_t) snap->http_verified_bot_geo_bypass,
+                     (ngx_atomic_uint_t) snap->http_rdns_lookups,
+                     (ngx_atomic_uint_t) snap->http_rdns_cache_hits,
+                     (ngx_atomic_uint_t) snap->http_rdns_verified,
+                     (ngx_atomic_uint_t) snap->http_rdns_failed);
 
     for (i = HEAVYBAG_REASON_NONE + 1; i < HEAVYBAG_REASON_MAX; i++) {
         p = ngx_snprintf(p, last - p, "http_blocked_%V %uA\n",
@@ -586,10 +601,18 @@ ngx_http_heavybag_status_json(u_char *p, u_char *last,
 
     p = ngx_snprintf(p, last - p,
                      "\"http\":{\"requests_total\":%uA,\"allowed\":%uA,"
-                     "\"allowlist_hits\":%uA,\"blocked\":{",
+                     "\"allowlist_hits\":%uA,"
+                     "\"verified_bot_geo_bypass\":%uA,"
+                     "\"rdns_lookups\":%uA,\"rdns_cache_hits\":%uA,"
+                     "\"rdns_verified\":%uA,\"rdns_failed\":%uA,\"blocked\":{",
                      (ngx_atomic_uint_t) snap->http_requests_total,
                      (ngx_atomic_uint_t) snap->http_allowed,
-                     (ngx_atomic_uint_t) snap->http_allowlist_hits);
+                     (ngx_atomic_uint_t) snap->http_allowlist_hits,
+                     (ngx_atomic_uint_t) snap->http_verified_bot_geo_bypass,
+                     (ngx_atomic_uint_t) snap->http_rdns_lookups,
+                     (ngx_atomic_uint_t) snap->http_rdns_cache_hits,
+                     (ngx_atomic_uint_t) snap->http_rdns_verified,
+                     (ngx_atomic_uint_t) snap->http_rdns_failed);
 
     for (i = HEAVYBAG_REASON_NONE + 1, first = 1; i < HEAVYBAG_REASON_MAX; i++) {
         p = ngx_snprintf(p, last - p, "%s\"%V\":%uA", first ? "" : ",",
@@ -755,10 +778,20 @@ ngx_http_heavybag_status_prometheus(u_char *p, u_char *last,
     p = ngx_snprintf(p, last - p,
                      "heavybag_http_requests_total %uA\n"
                      "heavybag_http_allowed_total %uA\n"
-                     "heavybag_http_allowlist_hits_total %uA\n",
+                     "heavybag_http_allowlist_hits_total %uA\n"
+                     "heavybag_http_verified_bot_geo_bypass_total %uA\n"
+                     "heavybag_http_rdns_lookups_total %uA\n"
+                     "heavybag_http_rdns_cache_hits_total %uA\n"
+                     "heavybag_http_rdns_verified_total %uA\n"
+                     "heavybag_http_rdns_failed_total %uA\n",
                      (ngx_atomic_uint_t) snap->http_requests_total,
                      (ngx_atomic_uint_t) snap->http_allowed,
-                     (ngx_atomic_uint_t) snap->http_allowlist_hits);
+                     (ngx_atomic_uint_t) snap->http_allowlist_hits,
+                     (ngx_atomic_uint_t) snap->http_verified_bot_geo_bypass,
+                     (ngx_atomic_uint_t) snap->http_rdns_lookups,
+                     (ngx_atomic_uint_t) snap->http_rdns_cache_hits,
+                     (ngx_atomic_uint_t) snap->http_rdns_verified,
+                     (ngx_atomic_uint_t) snap->http_rdns_failed);
 
     for (i = HEAVYBAG_REASON_NONE + 1; i < HEAVYBAG_REASON_MAX; i++) {
         p = ngx_snprintf(p, last - p,
