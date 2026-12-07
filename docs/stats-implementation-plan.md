@@ -8,7 +8,7 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_status.c
   - modules/ngx_http_heavybag/src/heavybag_status.h
 verified:
-  commit: e3aa83b
+  commit: c53d11d
   date: 2026-12-07
 links:
   - overview
@@ -152,37 +152,41 @@ Add a lock-free statistics and status subsystem to the existing `ngx_http_heavyb
 
 ## Architecture Analysis
 
-Key findings from codebase exploration (all `file:line` anchors verified against the
-live tree at `modules/ngx_http_heavybag/`):
+Key findings from codebase exploration, verified against the tree at plan time. They
+describe the code BEFORE the statistics subsystem existed; the original `file:line`
+anchors were converted to `path:symbol` anchors in 2026-12, so they still resolve:
 
-- **No shared state today.** `ngx_http_heavybag.h:57-61` explicitly documents that the
+- **No shared state (at plan time).** The header
+  `modules/ngx_http_heavybag/src/ngx_http_heavybag.h` explicitly documented that the
   module carries no shared writable state; workers are stateless w.r.t. each other.
   There is nothing to reuse — the shm zone is built from scratch.
-- **Only loc conf exists.** `ngx_http_heavybag_module_ctx` (`ngx_http_heavybag_module.c:196-208`)
+- **Only loc conf exists.** `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_module_ctx`
   has NULL `create_main_conf`, `create_srv_conf`. The stats subsystem needs a main conf
   (to hold the shm zone pointer) and a srv conf (to hold a per-vhost stat index).
 - **All HTTP verdicts funnel through one handler.**
-  `ngx_http_heavybag_preaccess_handler` (`ngx_http_heavybag_module.c:286-347`) is the single point
+  `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler` is the single point
   where every HTTP verdict is decided and returned. Counter increments belong here.
 - **All L4 verdicts funnel through one handler.** `ngx_stream_heavybag_handler`
-  (`heavybag_stream.c:142-165`) — two outcomes only (`NGX_DECLINED` / `NGX_STREAM_FORBIDDEN`).
-- **`reputation_check` is the shared verdict core** (`heavybag_reputation.c:14-98`), called
-  by HTTP (`:316`), STREAM (`heavybag_stream.c:155`), and SMTP-auth (`heavybag_authhttp.c:65`). It
+  (`modules/ngx_http_heavybag/src/heavybag_stream.c:ngx_stream_heavybag_handler`) — two outcomes only (`NGX_DECLINED` / `NGX_STREAM_FORBIDDEN`).
+- **`reputation_check` is the shared verdict core** (`modules/ngx_http_heavybag/src/heavybag_reputation.c:ngx_http_heavybag_reputation_check`), called
+  by HTTP (`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`),
+  STREAM (`modules/ngx_http_heavybag/src/heavybag_stream.c:ngx_stream_heavybag_handler`), and SMTP-auth
+  (`modules/ngx_http_heavybag/src/heavybag_authhttp.c:ngx_http_heavybag_authhttp_handler`). It
   computes the geo result into a *local* `res` and discards it; the reason is set via `ngx_str_set` to
   static human strings. It returns only `NGX_DECLINED` / `NGX_HTTP_FORBIDDEN` /
   `NGX_HTTP_NOT_FOUND`.
 - **The 403 verdict is overloaded** — blocklist, network-flag, and geo-country all
   return `NGX_HTTP_FORBIDDEN`, distinguished only by the human `reason` string. To get
   per-reason counters and a clean `$waf_reason`, a `reason_e` enum must become the
-  single source of truth (mirroring the existing `heavybag_type_str[]` table at
-  `ngx_http_heavybag_module.c:26-33`).
-- **Variable getter pattern is clean and copyable** — `$waf_type` getter at
-  `ngx_http_heavybag_module.c:698-730`, registered in `ngx_http_heavybag_preconfiguration`
-  (`:681-695`). New variables mirror this exactly.
+  single source of truth (mirroring the existing `heavybag_type_str[]` table, now
+  `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_type_str`).
+- **Variable getter pattern is clean and copyable** — `$waf_type` getter
+  `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_type_variable`, registered in
+  `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preconfiguration`. New variables mirror this exactly.
 - **Build is `config`-only.** Sources are a shell here-string in
-  `modules/ngx_http_heavybag/config:22-28`; adding `src/heavybag_status.c` is a one-line edit +
+  `modules/ngx_http_heavybag/config:heavybag_srcs`; adding `src/heavybag_status.c` is a one-line edit +
   reconfigure. `CMakeLists.txt` already passes `--add-dynamic-module=` and provides the
-  `heavybag_module` fast-rebuild target (`CMakeLists.txt:105-110`).
+  `heavybag_module` fast-rebuild target (`CMakeLists.txt`, target `heavybag_module`).
 - **No test framework exists** for the module — testing is curl-based integration
   against the sandbox nginx.
 
@@ -200,25 +204,25 @@ is captured below.**
 
 | Purpose | File Path | Location |
 |---------|-----------|----------|
-| reason enum + verdict type | `modules/ngx_http_heavybag/src/heavybag_rep.h` | core-only header (`:43` proto region) |
-| reason string table `heavybag_reason_str[]` | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | next to `heavybag_type_str[]` `:26-33` |
-| ctx struct extension | `modules/ngx_http_heavybag/src/ngx_http_heavybag.h` | inside `ngx_http_heavybag_ctx_t` `:89-99` |
+| reason enum + verdict type | `modules/ngx_http_heavybag/src/heavybag_rep.h` | core-only header, next to the `modules/ngx_http_heavybag/src/heavybag_rep.h:ngx_http_heavybag_reputation_check` prototype |
+| reason string table `heavybag_reason_str[]` | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | next to the type table `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_type_str` (landed as `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_reason_str`) |
+| ctx struct extension | `modules/ngx_http_heavybag/src/ngx_http_heavybag.h` | inside `modules/ngx_http_heavybag/src/ngx_http_heavybag.h:ngx_http_heavybag_ctx_t` |
 | shm counter struct defs | `modules/ngx_http_heavybag/src/heavybag_status.h` (NEW) | new file |
-| main/srv conf structs | `modules/ngx_http_heavybag/src/ngx_http_heavybag.h` | new structs near loc conf `:64-81` |
-| `reputation_check` out-param | `modules/ngx_http_heavybag/src/heavybag_reputation.c` | signature `:14`, body `:14-98` |
-| `reputation_check` decl | `modules/ngx_http_heavybag/src/heavybag_rep.h` | `:43` |
-| HTTP counter increments | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | in `preaccess_handler` `:286-347` |
-| STREAM counter increments | `modules/ngx_http_heavybag/src/heavybag_stream.c` | in `ngx_stream_heavybag_handler` `:142-165` |
-| new variables registration | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | in `preconfiguration` `:681-695` |
-| new variable getters | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | after `$waf_type` getter `:730` |
-| module ctx conf slots | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | `ngx_http_heavybag_module_ctx` `:196-208` |
-| shm zone creation | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | `postconfiguration` `:733-761` or new `init_main_conf` |
-| per-vhost index assignment | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | `postconfiguration` `:733-761` |
-| `waf_status` command entry | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | `ngx_http_heavybag_commands[]` `:70-193` |
+| main/srv conf structs | `modules/ngx_http_heavybag/src/ngx_http_heavybag.h` | new structs near `modules/ngx_http_heavybag/src/ngx_http_heavybag.h:ngx_http_heavybag_loc_conf_t` |
+| `reputation_check` out-param | `modules/ngx_http_heavybag/src/heavybag_reputation.c` | `modules/ngx_http_heavybag/src/heavybag_reputation.c:ngx_http_heavybag_reputation_check` |
+| `reputation_check` decl | `modules/ngx_http_heavybag/src/heavybag_rep.h` | `modules/ngx_http_heavybag/src/heavybag_rep.h:ngx_http_heavybag_reputation_check` |
+| HTTP counter increments | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | in `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler` |
+| STREAM counter increments | `modules/ngx_http_heavybag/src/heavybag_stream.c` | in `modules/ngx_http_heavybag/src/heavybag_stream.c:ngx_stream_heavybag_handler` |
+| new variables registration | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | in `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preconfiguration` |
+| new variable getters | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | after the `$waf_type` getter `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_type_variable` |
+| module ctx conf slots | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_module_ctx` |
+| shm zone creation | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_postconfiguration` or new `init_main_conf` |
+| per-vhost index assignment | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_postconfiguration` |
+| `waf_status` command entry | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c` | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_commands` |
 | status handler + serializers | `modules/ngx_http_heavybag/src/heavybag_status.c` (NEW) | new file |
-| build registration | `modules/ngx_http_heavybag/config` | `heavybag_srcs` `:22-28`, `heavybag_deps` `:14-20` |
+| build registration | `modules/ngx_http_heavybag/config` | `modules/ngx_http_heavybag/config:heavybag_srcs`, `modules/ngx_http_heavybag/config:heavybag_deps` |
 
-### Current `ngx_http_heavybag_ctx_t` (to extend) — `ngx_http_heavybag.h:89-99`
+### `ngx_http_heavybag_ctx_t` at plan time (to extend) — `modules/ngx_http_heavybag/src/ngx_http_heavybag.h:ngx_http_heavybag_ctx_t`
 ```c
 typedef struct {
     unsigned          spoof_swap:1;   /* replace body with Apache error page */
@@ -241,7 +245,7 @@ typedef struct {
     ngx_http_heavybag_reason_e reason;       /* $waf_reason outcome (valid iff verdict_set) */
 ```
 
-### `$waf_type` getter to mirror — `ngx_http_heavybag_module.c:698-730`
+### `$waf_type` getter to mirror — `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_type_variable`
 ```c
 static ngx_int_t
 ngx_http_heavybag_type_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
@@ -272,7 +276,7 @@ ngx_http_heavybag_type_variable(ngx_http_request_t *r, ngx_http_variable_value_t
     return NGX_OK;
 }
 ```
-Registration — `ngx_http_heavybag_module.c:681-695`:
+Registration — `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preconfiguration`:
 ```c
 static ngx_int_t
 ngx_http_heavybag_preconfiguration(ngx_conf_t *cf)
@@ -286,7 +290,7 @@ ngx_http_heavybag_preconfiguration(ngx_conf_t *cf)
 }
 ```
 
-### `ngx_http_heavybag_preaccess_handler` (verdict decision points) — `ngx_http_heavybag_module.c:286-347`
+### `ngx_http_heavybag_preaccess_handler` (verdict decision points) — `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`
 ```c
 static ngx_int_t
 ngx_http_heavybag_preaccess_handler(ngx_http_request_t *r)
@@ -337,14 +341,14 @@ ngx_http_heavybag_preaccess_handler(ngx_http_request_t *r)
 }
 ```
 
-### `ngx_http_heavybag_reputation_check` (to extend with geo/reason out) — `heavybag_reputation.c:14-98`
-Current signature (`heavybag_rep.h:43`):
+### `ngx_http_heavybag_reputation_check` (to extend with geo/reason out) — `modules/ngx_http_heavybag/src/heavybag_reputation.c:ngx_http_heavybag_reputation_check`
+Signature at plan time (`modules/ngx_http_heavybag/src/heavybag_rep.h:ngx_http_heavybag_reputation_check`):
 ```c
 ngx_int_t ngx_http_heavybag_reputation_check(ngx_heavybag_rep_conf_t *rep,
     struct sockaddr *sa, ngx_str_t *reason);
 ```
-Key internals: geo lookup at `heavybag_reputation.c:46` into local `res`; packed code
-`cc16 = (res.country[0] << 8) | res.country[1]` at `:67`. Decision branches set
+Key internals (both inside `ngx_http_heavybag_reputation_check`): geo lookup into local
+`res`; packed code `cc16 = (res.country[0] << 8) | res.country[1]`. Decision branches set
 `reason` via `ngx_str_set(...)` to: `"static blocklist"` (403), `"geo not whitelisted"`
 (404), `"network flag"` (403), `"geo country"` (403). Returns `NGX_DECLINED` on allow.
 
@@ -371,7 +375,7 @@ ngx_int_t ngx_http_heavybag_reputation_check(ngx_heavybag_rep_conf_t *rep,
 The human `reason` string remains for log compatibility (or is derived from
 `heavybag_reason_str[out->reason]`).
 
-### Geo result type + lookup API — `heavybag_geo.h:53-70`
+### Geo result type + lookup API — `modules/ngx_http_heavybag/src/heavybag_geo.h:ngx_http_heavybag_geo_result_t`
 ```c
 typedef struct {
     ngx_uint_t   found;          /* 1 if a network matched the address */
@@ -387,7 +391,7 @@ void ngx_http_heavybag_geo_lookup(ngx_http_heavybag_geo_db_t *db, struct sockadd
 Packed uint16 key for the per-country table: `cc16 = (country[0]<<8)|country[1]`.
 Recover printable bytes: `cc[0]=(cc16>>8)&0xFF; cc[1]=cc16&0xFF;`.
 
-### `ngx_stream_heavybag_handler` (L4 verdicts) — `heavybag_stream.c:142-165`
+### `ngx_stream_heavybag_handler` (L4 verdicts) — `modules/ngx_http_heavybag/src/heavybag_stream.c:ngx_stream_heavybag_handler`
 ```c
 static ngx_int_t
 ngx_stream_heavybag_handler(ngx_stream_session_t *s)
@@ -407,7 +411,7 @@ ngx_stream_heavybag_handler(ngx_stream_session_t *s)
 }
 ```
 
-### Module ctx conf slots (to fill main + srv) — `ngx_http_heavybag_module.c:196-208`
+### Module ctx conf slots (to fill main + srv) — `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_module_ctx`
 ```c
 static ngx_http_module_t  ngx_http_heavybag_module_ctx = {
     ngx_http_heavybag_preconfiguration,     /* preconfiguration */
@@ -421,7 +425,7 @@ static ngx_http_module_t  ngx_http_heavybag_module_ctx = {
 };
 ```
 
-### postconfiguration (phase handler registration) — `ngx_http_heavybag_module.c:733-761`
+### postconfiguration (phase handler registration) — `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_postconfiguration`
 ```c
 static ngx_int_t
 ngx_http_heavybag_postconfiguration(ngx_conf_t *cf)
@@ -442,8 +446,8 @@ ngx_http_heavybag_postconfiguration(ngx_conf_t *cf)
 (Per-vhost index assignment walks `cmcf->servers` here; shm zone is added via
 `ngx_shared_memory_add` here or in `init_main_conf`.)
 
-### `waf_status` command entry (template) — add to `ngx_http_heavybag_commands[]` `:70-193`
-Follow the `waf_mail_auth` NOARGS content-handler pattern (`:165-170`):
+### `waf_status` command entry (template) — add to `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_commands`
+Follow the `waf_mail_auth` NOARGS content-handler pattern (its entry in the same table):
 ```c
     { ngx_string("waf_status"),
       NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS,
@@ -454,7 +458,7 @@ Follow the `waf_mail_auth` NOARGS content-handler pattern (`:165-170`):
 ```
 The `ngx_command_t` layout is `{name, type, set, conf, offset, post}`.
 
-### Build registration — `modules/ngx_http_heavybag/config:22-28`
+### Build registration — `modules/ngx_http_heavybag/config:heavybag_srcs`
 ```sh
 heavybag_srcs="$ngx_addon_dir/src/ngx_http_heavybag_module.c \
          $ngx_addon_dir/src/heavybag_match.c \
@@ -465,7 +469,8 @@ heavybag_srcs="$ngx_addon_dir/src/ngx_http_heavybag_module.c \
          $ngx_addon_dir/src/heavybag_stream.c"
 ```
 Append `\\\n         $ngx_addon_dir/src/heavybag_status.c` to `heavybag_srcs`; add
-`$ngx_addon_dir/src/heavybag_status.h` to `heavybag_deps` (`:14-20`).
+`$ngx_addon_dir/src/heavybag_status.h` to `heavybag_deps`
+(`modules/ngx_http_heavybag/config:heavybag_deps`).
 
 ### Core stub_status counters (re-export) — nginx core, behind `#if (NGX_STAT_STUB)`
 ```c
@@ -570,7 +575,7 @@ Parallel `static ngx_str_t heavybag_reason_str[HEAVYBAG_REASON_MAX]` with tokens
 ```c
 #define HEAVYBAG_STAT_CC_SLOTS   512   /* closed-set country table, open-addressed */
 #define HEAVYBAG_FLAG_SLOTS      4     /* anon, satellite, anycast, drop            */
-/* NOTE: Tor has NO libloc flag bit (heavybag_geo.h:33-36 defines only 4 bits); Tor blocks
+/* NOTE: Tor has NO libloc flag bit (heavybag_geo.h NGX_HTTP_HEAVYBAG_GEO_FLAG_* defines only 4 bits); Tor blocks
  * surface as a CC "T1" geo-country verdict (HEAVYBAG_REASON_GEO), NOT a flag verdict. The
  * flag breakdown therefore maps only the 4 real bits via an explicit bit->slot table. */
 
@@ -615,10 +620,11 @@ struct, sized from the server count discovered at postconfiguration.)
 
 ### Backwards Compatibility & Migration
 - `reputation_check` gains a trailing `out` param (NULL = caller wants no verdict
-  detail). The prototype lives in `heavybag_rep.h:43` (`heavybag_reputation.h` is a thin shim with
+  detail). The prototype lives in `modules/ngx_http_heavybag/src/heavybag_rep.h:ngx_http_heavybag_reputation_check` (`heavybag_reputation.h` is a thin shim with
   NO prototype — do not edit it). All THREE call sites are updated in the same change:
-  HTTP `ngx_http_heavybag_module.c:316`, STREAM `heavybag_stream.c:155`, SMTP-auth
-  `heavybag_authhttp.c:65`. HTTP AND STREAM pass a real `ngx_http_heavybag_verdict_t *out` (HTTP
+  HTTP `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`,
+  STREAM `modules/ngx_http_heavybag/src/heavybag_stream.c:ngx_stream_heavybag_handler`, SMTP-auth
+  `modules/ngx_http_heavybag/src/heavybag_authhttp.c:ngx_http_heavybag_authhttp_handler`. HTTP AND STREAM pass a real `ngx_http_heavybag_verdict_t *out` (HTTP
   needs it for `$waf_country`/`$waf_reason` + per-country; STREAM needs `out->reason` to
   index `stream_denied[reason]`). SMTP-auth passes NULL. The human `reason` string is
   kept on all paths for log / `Auth-Status` compatibility.
@@ -644,16 +650,18 @@ location /waf/stat/ { waf_status; allow 127.0.0.1; allow ::1; deny all; }
    stream TU — NOT `ngx_http_heavybag.h`, which pulls `ngx_http.h`). Add `heavybag_reason_str[]` in
    `ngx_http_heavybag_module.c`. Keep the existing human `reason` strings in `reputation_check`
    or derive them from a second parallel table.
-2. **Extend ctx** (`ngx_http_heavybag.h:89-99`): add `geo_done:1`, `verdict_set:1`,
+2. **Extend ctx** (`modules/ngx_http_heavybag/src/ngx_http_heavybag.h:ngx_http_heavybag_ctx_t`): add `geo_done:1`, `verdict_set:1`,
    `country[2]`, `reason`.
-3. **Extend `reputation_check`** (declaration `heavybag_rep.h:43`; body `heavybag_reputation.c:14-98`):
+3. **Extend `reputation_check`** (declaration `modules/ngx_http_heavybag/src/heavybag_rep.h:ngx_http_heavybag_reputation_check`;
+   body `modules/ngx_http_heavybag/src/heavybag_reputation.c:ngx_http_heavybag_reputation_check`):
    add the `ngx_http_heavybag_verdict_t *out` param; set `out->reason` on EVERY branch
-   (including both allow paths: `HEAVYBAG_REASON_ALLOWLIST` for the allowlist short-circuit at
-   `:30`, `HEAVYBAG_REASON_NONE` for the geo-pass fall-through); copy `res` into `out->geo`
-   and set `out->geo_valid=1` after the geo lookup at `:46`. Update all three call sites:
-   HTTP `:316` (passes `out`; copies `out->geo.country` into `ctx->country` and sets
-   `ctx->geo_done` when `out->geo_valid`), STREAM `heavybag_stream.c:155` (passes `out`; reads
-   `out->reason` for `stream_denied[]`), SMTP-auth `heavybag_authhttp.c:65` (passes NULL).
+   (including both allow paths: `HEAVYBAG_REASON_ALLOWLIST` for the allowlist short-circuit,
+   `HEAVYBAG_REASON_NONE` for the geo-pass fall-through); copy `res` into `out->geo`
+   and set `out->geo_valid=1` after the geo lookup. Update all three call sites:
+   HTTP `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler` (passes `out`; copies `out->geo.country` into `ctx->country` and sets
+   `ctx->geo_done` when `out->geo_valid`), STREAM `modules/ngx_http_heavybag/src/heavybag_stream.c:ngx_stream_heavybag_handler` (passes `out`; reads
+   `out->reason` for `stream_denied[]`), SMTP-auth
+   `modules/ngx_http_heavybag/src/heavybag_authhttp.c:ngx_http_heavybag_authhttp_handler` (passes NULL).
    Do NOT touch `heavybag_reputation.h` (shim, no prototype). **NULL-guard:** every `out->...`
    write inside `reputation_check` MUST be skipped when `out == NULL` (SMTP-auth passes
    NULL); the `return rc` verdict paths stay byte-identical (`out` is write-only side
@@ -667,7 +675,7 @@ location /waf/stat/ { waf_status; allow 127.0.0.1; allow ::1; deny all; }
    &ngx_http_heavybag_module`) so the SAME name+tag re-add from the STREAM module resolves to
    the SAME zone (see STREAM access below). Set `zone->init`.
    **The `init(ngx_shm_zone_t *zone, void *data)` callback** follows the `limit_req`
-   pattern (`ngx_http_limit_req_module.c:728-741`) exactly — the misconception that
+   pattern (nginx core `ngx_http_limit_req_init_zone`) exactly — the misconception that
    `zone->data == NULL` signals fresh-start is WRONG; `zone->data` is always NULL at init:
    ```c
    shpool = (ngx_slab_pool_t *) zone->shm.addr;   /* core pre-overlays this */
@@ -704,9 +712,9 @@ location /waf/stat/ { waf_status; allow 127.0.0.1; allow ::1; deny all; }
    `nvhosts` count drives the zone size in step 4, so this count must be known BEFORE the
    zone is added — do the walk and the `ngx_shared_memory_add` both in postconfiguration,
    walk first. (Server-count change across reload resets counters, per step 4.)
-6. **Counter increments.** In `preaccess_handler` (`:286-347`), AFTER the early guards
+6. **Counter increments.** In `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`, AFTER the early guards
    (`r != r->main`, `!wlcf->enable`) and the ctx-ensure block, fetch the two extra confs
-   the increments need (the handler currently fetches only loc conf at `:299`):
+   the increments need (at plan time the handler fetched only the loc conf):
    `wmcf = ngx_http_get_module_main_conf(r, ngx_http_heavybag_module)` (-> shm `sh = wmcf->stat_zone->data`)
    and `wscf = ngx_http_get_module_srv_conf(r, ngx_http_heavybag_module)` (-> `wscf->stat_index`,
    bounds-checked `< wmcf->nvhosts`, else fall back to 0). Bump `sh->http_requests_total`
@@ -718,22 +726,24 @@ location /waf/stat/ { waf_status; allow 127.0.0.1; allow ::1; deny all; }
    `stat_index`, and (if `ctx->geo_done`) the per-country slot via
    `ngx_http_heavybag_stat_cc_bump(sh, cc16, blocked?)`. `HEAVYBAG_REASON_ALLOWLIST` vs
    `HEAVYBAG_REASON_NONE` both map to `http_allowed` but are distinguished for `$waf_reason`.
-   In `ngx_stream_heavybag_handler` (`heavybag_stream.c:142-165`) the handler reads the shm via the
+   In `ngx_stream_heavybag_handler` (`modules/ngx_http_heavybag/src/heavybag_stream.c:ngx_stream_heavybag_handler`) the handler reads the shm via the
    stream srv conf's zone pointer (step 4 STREAM access), bumps `stream_connections_total`
    once, then `stream_allowed` or `stream_denied[out.reason]`, and the shared per-country
    slot when `out.geo_valid`.
    **`cc_bump` claim protocol:** open-addressed probe on `cc16`; an empty slot has
    `cc16 == 0` (a real packed code is two printable uppercase ASCII bytes, so `\0` is
-   unreachable — invariant guaranteed by `heavybag_reputation.c:67`). Claim an empty slot with
+   unreachable — invariant guaranteed by the `cc16` packing in
+   `modules/ngx_http_heavybag/src/heavybag_reputation.c:ngx_http_heavybag_reputation_check`). Claim an empty slot with
    `ngx_atomic_cmp_set(&slot->cc16, 0, key)`; on CAS failure re-read the slot key and, if
    it now equals `key`, use it, else probe the next slot. If all `HEAVYBAG_STAT_CC_SLOTS` are
    taken, bump a `cc_overflow` counter and skip (defensive; 512 >> ~250).
 7. **New variables** (`ngx_http_heavybag_module.c`): register `$waf_country` and
-   `$waf_reason` in `preconfiguration` (`:681-695`); add getters after `:730`.
+   `$waf_reason` in `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preconfiguration`;
+   add getters after `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_type_variable`.
    `$waf_country`: if `!geo_done && wlcf->rep.geo_db != NULL`, perform a lazy
    `ngx_http_heavybag_geo_lookup` and cache into `ctx->country`/`geo_done`; emit 2 bytes or
    `not_found`. `$waf_reason`: emit `heavybag_reason_str[ctx->reason]` (or `none` if unset).
-8. **`waf_status` directive + content handler** (`ngx_http_heavybag_commands[]` `:70-193`,
+8. **`waf_status` directive + content handler** (`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_commands`,
    new `heavybag_status.c`): `ngx_http_heavybag_set_status` sets `clcf->handler =
    ngx_http_heavybag_status_handler`. The handler restricts to GET/HEAD, takes a snapshot of
    the shm struct, parses the last URI path segment, and dispatches to the serializer.
@@ -755,7 +765,7 @@ location /waf/stat/ { waf_status; allow 127.0.0.1; allow ::1; deny all; }
    RFC 8259 (`"`, `\`, control chars), Prometheus label values per the text-exposition
    spec (`\`, `"`, `\n`). Do NOT rely on the geo DB yielding clean bytes; escape
    unconditionally. Guard the upper-bound buffer-size multiplication against overflow.
-10. **Build glue** (`modules/ngx_http_heavybag/config:14-28`): add `src/heavybag_status.c` to
+10. **Build glue** (`modules/ngx_http_heavybag/config:heavybag_srcs`, `modules/ngx_http_heavybag/config:heavybag_deps`): add `src/heavybag_status.c` to
     `heavybag_srcs` and `src/heavybag_status.h` to `heavybag_deps`; reconfigure (touch the OpenSSL
     `ssl.h` first per the build-recipe memory) then `cmake --build build --target
     heavybag_module`.
@@ -879,7 +889,7 @@ integration tests below (drive distinct countries, assert table contents).
   ARGUMENT is non-NULL — previous cycle's struct), re-attach (`zone->shm.exists`), and
   fresh start (allocate from the slab pool, zero, stamp `start_time`). Keying off
   `zone->data == NULL` is WRONG (always NULL at init). Mitigation: copy the `limit_req`
-  init verbatim (`ngx_http_limit_req_module.c:728-741`); use a `tag` so the STREAM re-add
+  init verbatim (nginx core `ngx_http_limit_req_init_zone`); use a `tag` so the STREAM re-add
   resolves the same zone (STREAM passes `size = 0`, sets no init of its own).
 - **Per-vhost indexing correctness** with multiple/default servers: assign at
   postconfiguration by iterating `cmcf->servers`; verify index < `nvhosts` at runtime and

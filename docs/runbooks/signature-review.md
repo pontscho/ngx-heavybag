@@ -12,9 +12,13 @@ sources:
   - modules/ngx_http_heavybag/lists/scanners.list
   - modules/ngx_http_heavybag/lists/ja4.list
   - modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c
+  - modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler
+  - modules/ngx_http_heavybag/src/heavybag_match.c
   - modules/ngx_http_heavybag/tools/regen-ja4-list.py
+  - modules/ngx_http_heavybag/tools/ja4-curated.csv
+  - modules/ngx_http_heavybag/tools/regen-verified-crawler.py
 verified:
-  commit: 11451f5
+  commit: c53d11d
   date: 2026-12-07
 links:
   - data-file-updates
@@ -56,7 +60,8 @@ git log --format='%h %ad %s' --date=short -- .
 | `ja4.list` | JA4 of the TLS ClientHello | feeds `$waf_ua_is_spoofed` | generated, see [§6](#6-ja4list) |
 
 UA priority is scanner → ai-crawler → crawler → bot; the first list that
-matches wins. Vendor crawler documentation worth checking each pass: OpenAI,
+matches wins (`modules/ngx_http_heavybag/src/heavybag_match.c`, the class
+enum order). Vendor crawler documentation worth checking each pass: OpenAI,
 Anthropic, Google (common crawlers, special-case crawlers, user-triggered
 fetchers), Microsoft/Bing, Apple, Perplexity, Mistral, DuckDuckGo, Meta,
 Amazon, ByteDance, xAI, Brave, Yandex. Aggregators: Dark Visitors and the

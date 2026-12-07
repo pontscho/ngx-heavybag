@@ -17,11 +17,12 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_rate.c
   - modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c
   - modules/ngx_http_heavybag/tools/regen-ja4-list.py
+  - modules/ngx_http_heavybag/tools/ja4-curated.csv
   - modules/ngx_http_heavybag/tools/regen-verified-crawler.py
   - modules/ngx_http_heavybag/tests/run-config-tests.sh
   - cmake/Tests.cmake
 verified:
-  commit: 69ff11f
+  commit: c53d11d
   date: 2026-12-07
 links:
   - overview
@@ -29,6 +30,7 @@ links:
   - threat-model
   - build-matrix
   - verified-crawler-geo-exemption
+  - signature-review
 ---
 
 # Updating heavybag data files (lists, JA4 table, geo DB) on a running server
@@ -165,7 +167,8 @@ reads a half-written file fails or loads it truncated.
 ## Procedure: repo → production
 
 The repository is the source of truth for `modules/ngx_http_heavybag/lists/`.
-Edit there, never only on the server. The commands below use these
+Edit there, never only on the server; the periodic review that produces
+signature-list changes is [[signature-review]]. The commands below use these
 placeholders; set them for your deployment:
 
 ```sh
@@ -282,8 +285,8 @@ column format, source URL in `Notes`). It keeps only well-formed keys, derives
 the family from the application/library label with a UA fallback, and drops
 keys claimed by more than one family. It writes straight onto `<out>`, so point
 it at a temporary path and rename. The upstream export has been frozen since
-2026-05-15, so a re-run with all three inputs reproduces the current
-987-entry table.
+2026-05-15, so a re-run with all three inputs reproduces the current table
+(its entry count is the measured table in [[threat-intel-sources]] §7).
 
 ## Verified-crawler list regeneration
 
@@ -355,10 +358,12 @@ into the repo's `lists/`.
   another host or to plain HTTP is refused
   (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:check_url`,
   `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:PinnedRedirectHandler`).
-  Every prefix must parse strictly (no host bits) and match its key's family.
-  A prefix broader than `--max-v4-prefix` (default /16) or `--max-v6-prefix`
-  (default /32) aborts the run
-  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:parse`).
+  Every prefix, JSON or SAIL, must parse strictly (no host bits) and match its
+  key's family. A prefix broader than `--max-v4-prefix` (default /16) or
+  `--max-v6-prefix` (default /32) aborts the run
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:check_prefix`,
+  shared by `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:parse_json`
+  and `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:parse_sail`).
 - **Shrink guard.** A result smaller than `--min` (default 50 unique prefixes)
   is refused, so a truncated or hijacked download cannot shrink the live list.
   Pass a lower `--min` only for a deliberately small list. An offline run over

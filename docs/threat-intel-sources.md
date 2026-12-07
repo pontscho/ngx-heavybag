@@ -10,14 +10,16 @@ sources:
   - modules/ngx_http_heavybag/lists/referer.list
   - modules/ngx_http_heavybag/lists/ai-crawler.list
   - modules/ngx_http_heavybag/lists/crawler.list
+  - modules/ngx_http_heavybag/lists/scanners.list
   - modules/ngx_http_heavybag/lists/ja4.list
   - modules/ngx_http_heavybag/lists/verified-crawler.list
   - modules/ngx_http_heavybag/tools/regen-ja4-list.py
+  - modules/ngx_http_heavybag/tools/ja4-curated.csv
   - modules/ngx_http_heavybag/tools/regen-verified-crawler.py
   - modules/ngx_http_heavybag/src/heavybag_match.c:ngx_http_heavybag_verified_bot_compile
   - cmake/Versions.cmake
 verified:
-  commit: 69ff11f
+  commit: c53d11d
   date: 2026-12-07
 links:
   - threat-model
@@ -25,6 +27,7 @@ links:
   - build-matrix
   - verified-crawler-geo-exemption
   - data-file-updates
+  - signature-review
 ---
 # External Threat-Intel Sources for Header-Attack Fixtures
 
@@ -70,7 +73,7 @@ Two classes of source follow:
 | Source | Harvestable artifact | Format / licence | Size | Feeds | Caveat |
 |---|---|---|---|---|---|
 | **SecLists** `Fuzzing/User-Agents/UserAgents.fuzz.txt` | scanner + spoof + harvester UAs | plain-text, 1/line, MIT | ~2,454 (large) | `scanner-ua.list`, `bot.list`, fake-bot fixture | uncurated: HTML-entity junk lines + stale entries → sanitize |
-| **OWASP CRS** `rules/scanners-user-agents.data` (+ `REQUEST-913-SCANNER-DETECTION.conf`) | curated scanner-UA substrings (nikto, sqlmap, arachni, Hydra…) | `@pmFromFile`, 1 substring/line, Apache-2.0 | curated | `scanner-ua.list` (**identical shape**) | strip `#` comment lines |
+| **OWASP CRS** `regex-assembly/913100.ra` (rule 913100, `REQUEST-913-SCANNER-DETECTION.conf`); until 2026-11-17 `rules/scanners-user-agents.data` | curated scanner-UA substrings (nikto, sqlmap, arachni, Hydra…) | regex-assembly source (the deleted `.data` file was `@pmFromFile`, 1 substring/line), Apache-2.0 | curated | `scanner-ua.list` | CRS deleted the `.data` file in f9723321, see §7.4; strip comment lines |
 | **monperrus/crawler-user-agents** `crawler-user-agents.json` | legit-crawler regex `pattern` + `instances` | JSON, MIT | curated | **fake-bot reference** (pair with CIDR check) | catalogues *legitimate* crawlers — not a blocklist |
 | **JayBizzle/Crawler-Detect** `raw/Crawlers.txt` (+ `.json`, `.php`) | crawler-UA regexes (`^Nuclei`, `Acunetix`, `ApacheBench`…) | regex/line, MIT, **v1.4.0 2026-06-11** (very active) | thousands | regex UA matcher | matches UA *and* `From:`; includes legit bots |
 | **mitchellkrogza/nginx-ultimate-bad-bot-blocker** `_generator_lists/` | `bad-user-agents.list` (~690), `fake-googlebots.list` (~218), `bad-referrers.list` (~7,100) | plain-text for nginx `map`/`geo`, active (PRs → Nov 2025) | large | UA sig + **Referer sig** + fake-Googlebot | counts drift — re-pull live; magnitudes approximate |
@@ -121,7 +124,7 @@ Two classes of source follow:
 
 ## 5. Shortlist — best sources to build the header fixture from
 
-1. **OWASP CRS** `scanners-user-agents.data` — drop-in scanner-UA substrings (`scanner-ua.list` shape).
+1. **OWASP CRS** `regex-assembly/913100.ra` (formerly `scanners-user-agents.data`, deleted upstream 2026-11-17) — curated scanner-UA substrings for `scanner-ua.list`.
 2. **SecLists** `UserAgents.fuzz.txt` — broad UA corpus for scanner + fake-bot (sanitize).
 3. **monperrus/crawler-user-agents.json** — fake-bot reference regexes (pair with CIDR).
 4. **nginx-ultimate-bad-bot-blocker** `_generator_lists/` — UA + **bad-referrers** + fake-googlebots.
@@ -159,25 +162,26 @@ restricted files, dev-tool dotfiles) and `modules/ngx_http_heavybag/lists/args.l
 (WordPress REST batch probe). A `2026-11 live-log mining (2026-06..11)`
 section, fed by the live-log pass in [[threat-model]] §8, landed in
 ai-crawler, crawler, bot, scanner-ua and scanners. `bot.list` received only the
-live-log section and `args.list` only the upstream one.
+live-log section and `args.list` only the upstream one. The next pass, the
+2026-12 upstream sync, is in §7.4.
 
 Current entries per list (non-blank, non-comment lines):
 
 <!-- BEGIN MEASURED: heavybag-list-entry-counts -->
 | list | entries |
 |---|---:|
-| `ai-crawler.list` | 91 |
-| `crawler.list` | 34 |
-| `bot.list` | 43 |
-| `scanner-ua.list` | 73 |
-| `scanners.list` | 189 |
+| `ai-crawler.list` | 201 |
+| `crawler.list` | 58 |
+| `bot.list` | 104 |
+| `scanner-ua.list` | 152 |
+| `scanners.list` | 204 |
 | `args.list` | 7 |
 | `cookie.list` | 3 |
 | `referer.list` | 3 |
-| `ja4.list` | 982 |
+| `ja4.list` | 987 |
 | `verified-crawler.list` | 3 |
 | `verified-crawler-local.list` | 2 |
-<!-- END MEASURED: 9387322d4881 -->
+<!-- END MEASURED: 1e38c1052d19 -->
 
 ### 7.1 Upstream state, researched 2026-11-04
 
@@ -204,7 +208,9 @@ re-run reproduces the existing table at best. A new JA4 source is an open data
 gap (§4). The generator's docstring and the generated `ja4.list` header both
 record that the export is frozen since 2026-05-15
 (`modules/ngx_http_heavybag/tools/regen-ja4-list.py`,
-`modules/ngx_http_heavybag/lists/ja4.list`).
+`modules/ngx_http_heavybag/lists/ja4.list`). Since 2026-12 the generator also
+reads a committed curated input for browser releases newer than the export;
+see §7.4.
 
 ### 7.2 Verified-crawler IP-range endpoints (fake-bot CIDR half)
 
@@ -236,7 +242,7 @@ Endpoints confirmed live on 2026-11-04 (researched, not code-verified):
 | OpenAI | https://openai.com/gptbot.json, https://openai.com/searchbot.json, https://openai.com/chatgpt-user.json | |
 | Perplexity | https://www.perplexity.ai/perplexitybot.json, https://www.perplexity.ai/perplexity-user.json | |
 | Apple | https://search.developer.apple.com/applebot.json | |
-| Anthropic | https://claude.com/crawling/bots.json | one shared file for all Anthropic bots |
+| Anthropic | https://claude.com/crawling/bots.json | one shared file for the Anthropic crawlers; Claude-Agent's egress ranges were later published separately as a SAIL file (see below) |
 | Microsoft (Bing) | https://www.bing.com/toolbox/bingbot.json | |
 | DuckDuckGo | https://duckduckgo.com/duckduckbot.json | |
 | Mistral | `mistral.ai/mistralai-user-ips.json` | |
@@ -245,8 +251,21 @@ The generator's preset table (2026-12) is the code-verified successor of this
 research table. It covers every endpoint above except Google's
 `user-triggered-fetchers.json`, and adds Google's `special-crawlers.json`,
 OpenAI's `adsbot.json`, DuckDuckGo's `duckassistbot.json`, Seznam, Common
-Crawl's `ccbot.json` and Mistral's index-bot file; `--list-sources` prints the
-current table
+Crawl's `ccbot.json`, Mistral's index-bot file and, as the `ai_crawler` preset
+`google-agent`, Google-Agent's `user-triggered-agents.json` (Google-owned
+ranges, a file separate from the user-triggered fetchers). Anthropic's
+Claude-Agent also has its own range preset, the `ai_crawler` preset
+`claude-agent`: the egress addresses come from Anthropic's SAIL file at
+`claude.com/.well-known/sail`, a separate file on the same host as the
+`anthropic` preset's `bots.json`. It is the one non-JSON source. A
+fail-closed stdlib parser accepts only the TOML subset SAIL uses, requires a
+`draft-kelley-webbotauth-sail-` schema and takes the prefixes of every
+`[[prefix_sets]]` table, bare addresses as /32 or /128. Each prefix goes
+through the same checks as the JSON sources
+(`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:parse_sail`,
+`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:parse_sail_toml`,
+`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:check_prefix`).
+`--list-sources` prints the current table
 (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:PRESETS`). Left
 out on purpose, with the reasons in the comment above that table:
 
@@ -254,10 +273,15 @@ out on purpose, with the reasons in the comment above that table:
   Engine tenant zone, so any App Engine tenant can fetch from them with any
   UA. Being in range does not prove the request is Google's, the same
   shared-tenant argument that makes the module refuse such zones as rDNS
-  suffixes ([[verified-crawler-geo-exemption]]).
+  suffixes ([[verified-crawler-geo-exemption]]). The
+  `user-triggered-fetchers-google.json` variant waits for an operator
+  decision: Google does not say which products it covers, and if it includes
+  Apps Script or App Engine user code, a preset would let such code pass the
+  `ai_crawler` fake-bot check.
 - **Amazon (Amazonbot).** The addresses are published as bare IPs in an HTML
   page, not as a machine-readable prefix file.
-- **Meta, Bytespider, xAI.** No range file is published at all.
+- **Meta (including HatchFeed), Bytespider, xAI.** No range file is
+  published at all.
 
 `Mediapartners-Google` is classified as a crawler UA since 2026-12
 (`modules/ngx_http_heavybag/lists/crawler.list`); its ranges are in
@@ -297,6 +321,52 @@ copy (2026-06-12, 63,517,012 bytes) is kept as `geodb/location.db.prev-20260612`
 The geo-dependent integration suites validate their ground truth against the DB
 at run time and SKIP when it has drifted from the baked conf, so re-run them
 after the swap (see [[qa-test-matrix]]).
+
+### 7.4 2026-12 upstream sync
+
+On 2026-12-07 every UA and path list was re-diffed against its upstream
+sources since the 2026-11-04 pass, following [[signature-review]]. Each list
+got a dated `2026-12 upstream sync` section; its header names the sources
+and its comment records what was skipped or narrowed and why. The resulting
+entry counts are the measured table under §7.
+
+| List | Sources named in its 2026-12 section |
+|---|---|
+| `ai-crawler.list` | ai-robots-txt/ai.robots.txt `robots.json`, monperrus/crawler-user-agents, Cloudflare bot directory, vendor docs |
+| `crawler.list` | monperrus/crawler-user-agents, Matomo device-detector `bots.yml`, vendor docs |
+| `bot.list` | monperrus/crawler-user-agents, Cloudflare bot directory, vendor docs |
+| `scanner-ua.list` | OWASP CRS `regex-assembly/913100.ra`, crawler-user-agents scanner tag |
+| `scanners.list` | CISA KEV, nuclei-templates |
+
+(`modules/ngx_http_heavybag/lists/ai-crawler.list`,
+`modules/ngx_http_heavybag/lists/crawler.list`,
+`modules/ngx_http_heavybag/lists/bot.list`,
+`modules/ngx_http_heavybag/lists/scanner-ua.list`,
+`modules/ngx_http_heavybag/lists/scanners.list`.)
+
+**OWASP CRS moved its scanner-UA list.** CRS deleted
+`rules/scanners-user-agents.data` in commit f9723321 (2026-11-17); the list
+now lives in `regex-assembly/913100.ra`, which is what the 2026-12 pass diffed
+against (`modules/ngx_http_heavybag/lists/scanner-ua.list`, section comment).
+The committed raw pull
+`modules/ngx_http_heavybag/tests/corpus/fixtures/raw/crs-scanners-user-agents.data`
+that `modules/ngx_http_heavybag/tools/build-header-fixtures.pl` still reads
+is therefore a snapshot of a file that no longer exists upstream; refreshing
+it means extracting from `913100.ra`.
+
+**JA4: the export is still frozen, so a curated input was added.** The
+Niicolaa/ja4db export has had no new data since 2026-05-15 and the FoxIO
+mapping has not moved, so current Chrome and Safari 26 fingerprints were
+missing. `modules/ngx_http_heavybag/tools/regen-ja4-list.py` now takes a third
+input, the committed `modules/ngx_http_heavybag/tools/ja4-curated.csv`:
+hand-measured fingerprints in the FoxIO column layout, with the source URLs
+in `Notes`. Its rows go through the same single-family conflict rule as the
+other inputs, and `modules/ngx_http_heavybag/lists/ja4.list` was regenerated
+from all three. A new open JA4 dataset remains an open data gap (§4).
+
+**Researched 2026-12-07, not code-verified:** the upstream source sizes for
+this pass were not recorded, so there is no 2026-12 counterpart to the
+§7.1 previous → current table.
 
 ## 8. nginx security advisories behind the build pin
 

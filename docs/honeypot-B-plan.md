@@ -10,7 +10,7 @@ sources:
   - modules/ngx_http_heavybag/tests/run-replay-tests.sh
   - modules/ngx_http_heavybag/tests/heavybag-replay-test.conf
 verified:
-  commit: e3aa83b
+  commit: c53d11d
   date: 2026-12-07
 links:
   - threat-model
@@ -184,8 +184,10 @@ in any emitted artifact — security-officer S4).
 
 ## 5. Reason mapping (the TP assertion table)
 
-Plain keys verified against `heavybag_status.c:224,241`. Reason labels are
-`waf_reason_str[]` (`ngx_http_heavybag_module.c:59-76`).
+Plain keys verified against
+`modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_status_plain`.
+Reason labels are `ngx_http_heavybag_reason_str[]`
+(`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_reason_str`).
 
 | dimension / source | expected counter (plain key) | notes |
 |---|---|---|
@@ -199,7 +201,8 @@ Plain keys verified against `heavybag_status.c:224,241`. Reason labels are
 
 **Inspector C1 correction:** `http_scanner_path_{404,403,444}` action buckets do
 NOT increment in detect mode — the detect branch returns before the action
-`switch` (`ngx_http_heavybag_module.c:1021-1046`). Action-split is **enforce-only**;
+`switch` (scanner-path stage of
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`). Action-split is **enforce-only**;
 detect gives the single aggregate `http_would_block_scanner_path`. The plan does
 NOT rely on action buckets.
 
@@ -216,7 +219,8 @@ geo_whitelist, flag, allowlist`.
 > An "all labels delta == 0" FP gate therefore stays valid without changes.
 
 **Counter read + reset (inspector C2):** counters do NOT zero on `nginx -s
-reload` (the shm struct is re-used verbatim, `ngx_http_heavybag_module.c:2244-2248`).
+reload` (the shm struct is re-used verbatim,
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_stat_init_zone`).
 The ONLY reset mechanism is **delta snapshots** — `getcnt` before, replay, `getcnt`
 after, assert on the delta (exactly `run-stat-tests.sh:40-46` `assert_delta`).
 There is no reload-reset path.

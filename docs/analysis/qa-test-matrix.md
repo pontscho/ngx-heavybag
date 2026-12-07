@@ -24,7 +24,7 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_stat_cc_bump
   - cmake/Tests.cmake
 verified:
-  commit: 69ff11f
+  commit: c53d11d
   date: 2026-12-07
 links:
   - qa-findings
@@ -454,7 +454,7 @@ Closes the critic's third un-probed surface. `ngx_http_heavybag_ua_spoof_eval()`
 | UNKNOWN guard (ja4) | absent(UNKNOWN) / Chrome | 200 | a JA4 not in the list suppresses the signal |
 | observe | tool / Chrome, `waf_spoof_block off` | 200, X-Spoof=1 | detected (observability) but not blocked |
 | detect | tool / Chrome, `waf detect` | 200, X-Spoof=1 | would-block recorded, request allowed |
-| cidr_signal | fake `Googlebot` UA, IP outside verified CIDR | 403 `spoof` | the second signal; spoof runs before fake-bot (`module.c:1163`<`:1213`) so the verdict is SPOOF |
+| cidr_signal | fake `Googlebot` UA, IP outside verified CIDR | 403 `spoof` | the second signal; spoof runs before fake-bot in `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`, so the verdict is SPOOF |
 | cidr control | `Googlebot` inside CIDR; non-crawler UA outside | 200 | needs both the crawler class AND an out-of-range IP |
 
 **Verdict:** **no production defect.** The mismatch matrix is exact and symmetric, both UNKNOWN guards suppress false positives, observe/detect downgrade correctly, and the cidr_signal fires (and wins over fake-bot) as designed. Purely additive: **no `src/*.c`/`*.h` edited; deployed SSL `.so` unchanged**. New files: `tests/run-spoof-fuzz.sh`, `tests/heavybag-spoof-fuzz.conf`, +1 CTest registration (`heavybag_spoof`; CTest count 12 -> 13). (One test-harness bug was caught + fixed during the run: the error-log filter initially flagged benign `[notice] worker process ... exited with code 0` reload lines; narrowed to non-zero exits / signals only.)
@@ -562,7 +562,32 @@ current case list, so no counts are typed here.
   the deliberately excluded sources must never be listed, and the selection
   (Google default, `--bing` alias, repeatable and de-duplicated `--source`,
   `--url` combined with `--source`), the class-named header and the
-  per-source host pins are all asserted. It is wired into
+  per-source host pins are all asserted. The `google-agent` preset has its
+  own cases: it is in the `ai_crawler` group only, pinned to Google's host,
+  never points at the tenant-space user-triggered fetchers file, parses the
+  Google schema, and a bad prefix (host bits, family mismatch, broader than
+  /32) fails closed and leaves `--output` untouched
+  (`modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py:PresetTest`).
+  The `claude-agent` preset and its SAIL parser have their own cases in the
+  same class:
+  - the preset is `ai_crawler` and pinned to Claude's host
+    (`modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py:test_claude_agent_is_ai_crawler_pinned_to_claude_host`);
+  - a real-file fixture parses
+    (`modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py:test_sail_real_fixture_parses_to_ten_host_prefixes`);
+  - the accepted TOML-subset values parse, and a `#` inside a string is not a
+    comment
+    (`modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py:test_sail_toml_subset_values`,
+    `modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py:test_sail_hash_inside_string_is_not_a_comment`);
+  - every `[[prefix_sets]]` table is taken, and bare addresses are normalised
+    to host prefixes
+    (`modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py:test_sail_all_prefix_sets_taken_and_normalised`);
+  - out-of-subset syntax is refused
+    (`modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py:test_sail_parser_rejections`);
+  - a bad document, and a document with no prefixes, both fail closed
+    (`modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py:test_claude_agent_bad_document_fails_closed`,
+    `modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py:test_claude_agent_zero_prefixes_refused`).
+
+  It is wired into
   `modules/ngx_http_heavybag/tests/unit/run-unit-tests.sh` and skipped when
   python3 is absent. `modules/ngx_http_heavybag/tests/unit/test-stat-cc.c`'s
   distinct-value snapshot case now also covers the five new HTTP counters.

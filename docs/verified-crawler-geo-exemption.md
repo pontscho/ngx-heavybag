@@ -18,7 +18,7 @@ sources:
   - modules/ngx_http_heavybag/tests/run-reputation-precedence.sh
   - modules/ngx_http_heavybag/tests/run-config-tests.sh
 verified:
-  commit: 69ff11f
+  commit: c53d11d
   date: 2026-12-07
 links:
   - threat-model
@@ -114,6 +114,14 @@ section of `README.md`.
    host, so selecting one preset never opens another's host
    (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:PRESETS`,
    `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:check_url`).
+   The one non-JSON preset is `claude-agent`: Anthropic publishes the
+   Claude-Agent egress addresses as a SAIL file on its own host
+   (`claude.com/.well-known/sail`). A fail-closed parser accepts only the TOML
+   subset SAIL uses. Every `[[prefix_sets]]` table is taken, not only the sets
+   the Claude-Agent `[[services]]` entry names (an operator decision), and each
+   prefix passes the same checks as a JSON one
+   (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:parse_sail`,
+   `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:check_prefix`).
 
 ## Alternatives rejected
 
@@ -133,11 +141,17 @@ section of `README.md`.
   ranges reverse-resolve into the App Engine tenant zone, so any App Engine
   tenant can fetch from them with any UA. Being in range does not prove the
   request is Google's; it is item 4's shared-tenant problem in CIDR form.
+  Google-Agent is a different file: its `user-triggered-agents.json` carries
+  Google-owned ranges, so it is admitted as the `ai_crawler` preset
+  `google-agent`. The `user-triggered-fetchers-google.json` variant is not a
+  preset pending an operator decision, because Google does not say whether it
+  covers Apps Script or App Engine user code
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:PRESETS`).
 - **Amazon (Amazonbot) as a preset.** Rejected for now: the addresses are
   published only as bare IPs inside an HTML page, with no prefix file to
   validate. Scraping HTML would bypass the fail-closed JSON validation.
-- **Meta, Bytespider and xAI presets.** Not possible: none of them publishes a
-  range file. Their crawlers can only be verified by rDNS, if at all.
+- **Meta (including HatchFeed), Bytespider and xAI presets.** Not possible:
+  none of them publishes a range file. Their crawlers can only be verified by rDNS, if at all.
 - **Changing `reputation_check()`** so the exemption applies to every head.
   Rejected: the stream and mail heads have no UA, and the shared decision
   function stays identical across heads.
