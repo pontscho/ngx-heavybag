@@ -107,23 +107,10 @@ The new descriptive parser is a **second, independent layer**. `$waf_ua_category
 
 ### Request context (extend here)
 `ngx_http_heavybag_ctx_t` — `modules/ngx_http_heavybag/src/ngx_http_heavybag.h:ngx_http_heavybag_ctx_t` — flat struct, `ngx_pcalloc`'d (zero = "unknown"):
-```c
-typedef struct {
-    unsigned          spoof_swap:1;
-    unsigned          spoof_done:1;
-    unsigned          classified:1;   /* ua field already computed */
-    ngx_str_t         spoof_body;
-    struct sockaddr  *client_sa;
-    socklen_t         client_socklen;
-    ngx_http_heavybag_ua_e ua;             /* $waf_type outcome */
-    unsigned              geo_done:1;
-    unsigned              verdict_set:1;
-    u_char                country[2];
-    ngx_http_heavybag_reason_e reason;
-    unsigned              asn_done:1;
-    uint32_t              asn;
-} ngx_http_heavybag_ctx_t;
-```
+At plan time it held the spoof flags (`spoof_swap`, `spoof_done`), `classified`,
+`spoof_body`, the canonical `client_sa` / `client_socklen`, the `ua` class (`$waf_type`),
+the stats verdict fields (`geo_done`, `verdict_set`, `country[2]`, `reason`) and the cached
+ASN (`asn_done`, `asn`).
 Allocation sites at plan time: POST_READ and PREACCESS (guarded `ctx==NULL`); each getter lazily allocs too. Today all of them go through one helper, `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_get_ctx`.
 
 ### Variable registration (imperative, extend here)
@@ -137,7 +124,7 @@ Allocation sites at plan time: POST_READ and PREACCESS (guarded `ctx==NULL`); ea
 - JA4 is a **purely opaque hash** — no semantic decoding, no known-fingerprint table anywhere in code or `lists/`. We add the table (`lists/ja4.list`).
 
 ### Build wiring
-`modules/ngx_http_heavybag/config` — `heavybag_deps` (10 headers) lines 14-23, `heavybag_srcs` (10 sources) lines 25-34. No module-local `CMakeLists.txt`; the top-level `CMakeLists.txt:130` passes `--add-dynamic-module=.../modules/ngx_http_heavybag`. Output `.so` at `nginx/objs/ngx_http_heavybag_module.so` copied to sandbox (`CMakeLists.txt:151-153`).
+`modules/ngx_http_heavybag/config` — `modules/ngx_http_heavybag/config:heavybag_deps` (headers) and `modules/ngx_http_heavybag/config:heavybag_srcs` (sources). No module-local `CMakeLists.txt`; the top-level `CMakeLists.txt` passes `--add-dynamic-module=.../modules/ngx_http_heavybag`, and its `heavybag_module` target copies the built `ngx_http_heavybag_module.so` to the sandbox.
 
 ## Captured Information (for implementation phase)
 
@@ -152,7 +139,7 @@ Allocation sites at plan time: POST_READ and PREACCESS (guarded `ctx==NULL`); ea
 | JA4 list directive setter | `src/ngx_http_heavybag_module.c` | Near `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_set_ua_list` + commands table |
 | Copy JA4 ex-data → ctx | `src/ngx_http_heavybag_module.c` | `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`, after the `ua_classify` call |
 | `is_spoofed` computation | `src/heavybag_ua_parse.c` | New `ngx_http_heavybag_ua_spoof_eval()` |
-| 5 variable getters | `src/ngx_http_heavybag_module.c` | After existing getters (`~:2211`) |
+| 5 variable getters | `src/ngx_http_heavybag_module.c` | After the existing getters (e.g. `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_ja4_variable`) |
 | 5 `add_variable` calls | `src/ngx_http_heavybag_module.c` | In `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preconfiguration` |
 | Build wiring | `modules/ngx_http_heavybag/config` | `modules/ngx_http_heavybag/config:heavybag_srcs`, `modules/ngx_http_heavybag/config:heavybag_deps` |
 | Curated token enrichment | `modules/ngx_http_heavybag/lists/{ai-crawler,crawler,bot,scanner-ua}.list` | append |
@@ -161,162 +148,75 @@ Allocation sites at plan time: POST_READ and PREACCESS (guarded `ctx==NULL`); ea
 | Unit tests | `modules/ngx_http_heavybag/tests/unit/` (alongside `test-ja4.c`) | new test file `test_heavybag_ua_parse.c`, registered with the existing ctest harness |
 
 ### Imports/Includes (parser .c)
-```c
-#include <ngx_config.h>      /* ngx types */
-#include <ngx_core.h>        /* ngx_str_t, ngx_strlcasestrn, ngx_pnalloc */
-#include <ngx_http.h>        /* ngx_http_request_t */
-#include "ngx_http_heavybag.h"    /* enums, ctx, loc_conf */
-#include "heavybag_ua_parse.h"    /* own API */
-```
+`ngx_config.h`, `ngx_core.h` (`ngx_str_t`, `ngx_strlcasestrn`, `ngx_pnalloc`), `ngx_http.h`
+(`ngx_http_request_t`), `ngx_http_heavybag.h` (enums, ctx, loc conf) and the parser's own
+`heavybag_ua_parse.h`.
 
-### Type Definitions (NEW — to add in `ngx_http_heavybag.h`)
-```c
-/* Descriptive browser family — values are stable string-table indices.
- * 0 == UNKNOWN so ngx_pcalloc'd ctx defaults correctly. */
-typedef enum {
-    HEAVYBAG_BROWSER_UNKNOWN = 0,
-    HEAVYBAG_BROWSER_MSIE, HEAVYBAG_BROWSER_EDGE, HEAVYBAG_BROWSER_FIREFOX, HEAVYBAG_BROWSER_CHROME,
-    HEAVYBAG_BROWSER_YABROWSER, HEAVYBAG_BROWSER_SAFARI, HEAVYBAG_BROWSER_SAMSUNG,
-    HEAVYBAG_BROWSER_XIAOMIBROWSER, HEAVYBAG_BROWSER_OPERA, HEAVYBAG_BROWSER_SLEIPNIR,
-    HEAVYBAG_BROWSER_VIVALDI, HEAVYBAG_BROWSER_ANDROIDBROWSER, HEAVYBAG_BROWSER_SILK,
-    HEAVYBAG_BROWSER_CURL, HEAVYBAG_BROWSER_WGET, HEAVYBAG_BROWSER_FFMPEG,
-    HEAVYBAG_BROWSER_APPLECOREMEDIA, HEAVYBAG_BROWSER_LIBMPV,
-    /* 2026 additions */
-    HEAVYBAG_BROWSER_DUCKDUCKGO, HEAVYBAG_BROWSER_WHALE, HEAVYBAG_BROWSER_UCBROWSER,
-    HEAVYBAG_BROWSER_HUAWEIBROWSER, HEAVYBAG_BROWSER_OPERAGX,
-    HEAVYBAG_BROWSER_HEADLESSCHROME, HEAVYBAG_BROWSER_PYTHON, HEAVYBAG_BROWSER_GOHTTP,
-    HEAVYBAG_BROWSER_JAVA, HEAVYBAG_BROWSER_OKHTTP,
-    HEAVYBAG_BROWSER_MAX
-} ngx_http_heavybag_ua_browser_e;
+### Type Definitions (NEW — planned for `ngx_http_heavybag.h`)
+Five enums, each with `UNKNOWN = 0` so a `ngx_pcalloc`'d ctx defaults correctly and a
+terminating `_MAX`; the values double as stable string-table indices.
+- **Browser:** MSIE, Edge, Firefox, Chrome, YaBrowser, Safari, Samsung, Xiaomi, Opera,
+  Sleipnir, Vivaldi, Android browser, Silk, curl, wget, ffmpeg, AppleCoreMedia, libmpv.
+  The 2026 additions are DuckDuckGo, Whale, UC, Huawei, Opera GX, HeadlessChrome, Python,
+  Go http, Java and OkHttp.
+- **OS:** Windows, the Apple family, Android, Linux, BSD, ChromeOS, the Xbox / PlayStation /
+  Nintendo consoles, InetTV, BlackBerry, watchOS, webOS, Windows Phone, and HarmonyOS. The
+  HarmonyOS check must run BEFORE the Android fallback.
+- **Category:** mobile, tablet, pc, tv, console, plus the threat classes scanner /
+  ai-crawler / crawler / bot, which are taken over from `ctx->ua`.
+- **Vendor:** Apple, Mozilla, Google, Microsoft, Opera, Samsung, Xiaomi, MegaIndex, Yahoo,
+  Baidu, Yandex, Facebook, DuckDuckGo, Pinterest, Alexa, Twitter, Huawei, Naver.
+- **TLS family:** chromium (JA4 cannot split Chromium variants), firefox, safari, tool
+  (curl, go, python, java, okhttp, wget, ...) and bot.
 
-typedef enum {
-    HEAVYBAG_OS_UNKNOWN = 0,
-    HEAVYBAG_OS_WINDOWS, HEAVYBAG_OS_IPHONE, HEAVYBAG_OS_IPAD, HEAVYBAG_OS_IPOD, HEAVYBAG_OS_MACOS,
-    HEAVYBAG_OS_ANDROID, HEAVYBAG_OS_LINUX, HEAVYBAG_OS_BSD, HEAVYBAG_OS_CROS,
-    HEAVYBAG_OS_XBOX360, HEAVYBAG_OS_XBOXONE, HEAVYBAG_OS_PSP, HEAVYBAG_OS_PSVITA,
-    HEAVYBAG_OS_PS3, HEAVYBAG_OS_PS4, HEAVYBAG_OS_PS5,
-    HEAVYBAG_OS_NINTENDO3DS, HEAVYBAG_OS_NINTENDODSI, HEAVYBAG_OS_NINTENDOWII, HEAVYBAG_OS_NINTENDOWIIU,
-    HEAVYBAG_OS_INETTV, HEAVYBAG_OS_BLACKBERRY10, HEAVYBAG_OS_BLACKBERRY,
-    HEAVYBAG_OS_WATCHOS, HEAVYBAG_OS_WEBOS, HEAVYBAG_OS_WPHONE,
-    HEAVYBAG_OS_HARMONYOS,  /* 2026 addition — match BEFORE android fallback */
-    HEAVYBAG_OS_MAX
-} ngx_http_heavybag_ua_os_e;
-
-/* Device class; the bot-class values mirror ngx_http_heavybag_ua_e and are taken
- * over from ctx->ua when it is a threat class. */
-typedef enum {
-    HEAVYBAG_CAT_UNKNOWN = 0,
-    HEAVYBAG_CAT_MOBILE, HEAVYBAG_CAT_TABLET, HEAVYBAG_CAT_PC, HEAVYBAG_CAT_TV, HEAVYBAG_CAT_CONSOLE,
-    HEAVYBAG_CAT_SCANNER, HEAVYBAG_CAT_AI_CRAWLER, HEAVYBAG_CAT_CRAWLER, HEAVYBAG_CAT_BOT,
-    HEAVYBAG_CAT_MAX
-} ngx_http_heavybag_ua_category_e;
-
-typedef enum {
-    HEAVYBAG_VENDOR_UNKNOWN = 0,
-    HEAVYBAG_VENDOR_APPLE, HEAVYBAG_VENDOR_MOZILLA, HEAVYBAG_VENDOR_GOOGLE, HEAVYBAG_VENDOR_MS,
-    HEAVYBAG_VENDOR_OPERA, HEAVYBAG_VENDOR_SAMSUNG, HEAVYBAG_VENDOR_XIAOMI, HEAVYBAG_VENDOR_MEGAINDEX,
-    HEAVYBAG_VENDOR_YAHOO, HEAVYBAG_VENDOR_BAIDU, HEAVYBAG_VENDOR_YANDEX, HEAVYBAG_VENDOR_FACEBOOK,
-    HEAVYBAG_VENDOR_DUCKDUCKGO, HEAVYBAG_VENDOR_PINTEREST, HEAVYBAG_VENDOR_ALEXA, HEAVYBAG_VENDOR_TWITTER,
-    HEAVYBAG_VENDOR_HUAWEI, HEAVYBAG_VENDOR_NAVER,  /* additions */
-    HEAVYBAG_VENDOR_MAX
-} ngx_http_heavybag_ua_vendor_e;
-
-/* Coarse TLS client family for JA4<->UA comparison. JA4 cannot split
- * Chromium variants, so chromium is one family. */
-typedef enum {
-    HEAVYBAG_TLSFAM_UNKNOWN = 0,
-    HEAVYBAG_TLSFAM_CHROMIUM, HEAVYBAG_TLSFAM_FIREFOX, HEAVYBAG_TLSFAM_SAFARI,
-    HEAVYBAG_TLSFAM_TOOL,   /* curl, go, python, java, okhttp, wget, ... */
-    HEAVYBAG_TLSFAM_BOT,    /* fingerprints attributed to crawlers/automation */
-    HEAVYBAG_TLSFAM_MAX
-} ngx_http_heavybag_tls_family_e;
-```
+They shipped in their own header, not in `ngx_http_heavybag.h`:
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_ua_enums.h:ngx_http_heavybag_ua_browser_e`,
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_ua_enums.h:ngx_http_heavybag_ua_os_e`,
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_ua_enums.h:ngx_http_heavybag_ua_category_e`,
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_ua_enums.h:ngx_http_heavybag_ua_vendor_e`,
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_ua_enums.h:ngx_http_heavybag_tls_family_e`.
 
 ### ctx additions (in `ngx_http_heavybag_ctx_t`)
-```c
-    /* descriptive UA parse (lazy) */
-    unsigned                    ua_parsed:1;
-    ngx_http_heavybag_ua_browser_e   ua_browser;
-    ngx_http_heavybag_ua_os_e        ua_os;
-    ngx_http_heavybag_ua_category_e  ua_category;
-    ngx_http_heavybag_ua_vendor_e    ua_vendor;
-    ngx_str_t                   ua_version;     /* slice into r->headers_in.user_agent->value, NOT copied */
-    /* spoof */
-    unsigned                    spoof_evaluated:1;
-    unsigned                    is_spoofed:1;
-    ngx_str_t                   ja4;            /* copied from SSL ex-data at preaccess; len 0 = no TLS */
-```
+- the lazy descriptive parse: `ua_parsed:1` plus browser, OS, category and vendor enums;
+- `ua_version`, a slice into `r->headers_in.user_agent->value` (NOT copied);
+- the spoof bits `spoof_evaluated:1` and `is_spoofed:1`;
+- `ja4`, an `ngx_str_t` taken from the SSL ex-data at PREACCESS (len 0 means no TLS).
+
+See `modules/ngx_http_heavybag/src/ngx_http_heavybag.h:ngx_http_heavybag_ctx_t`.
 
 ### Parser API (`heavybag_ua_parse.h`)
+Two lazy entry points, both taking the request, the loc conf and the ctx:
 ```c
-#ifndef HEAVYBAG_UA_PARSE_H
-#define HEAVYBAG_UA_PARSE_H
-#include <ngx_core.h>
-#include <ngx_http.h>
-#include "ngx_http_heavybag.h"
-
-/* Fill ctx->ua_browser/ua_os/ua_category/ua_vendor/ua_version from the UA header.
- * Lazy: no-op if ctx->ua_parsed is already set. Requires ctx->classified
- * (calls ngx_http_heavybag_ua_classify if needed) so category can take over the
- * threat label. */
 void ngx_http_heavybag_ua_parse(ngx_http_request_t *r,
     ngx_http_heavybag_loc_conf_t *wlcf, ngx_http_heavybag_ctx_t *ctx);
-
-/* Evaluate ctx->is_spoofed (lazy via spoof_evaluated). Uses ctx->ja4 (TLS),
- * the parsed UA family, and verified-bot CIDR reinforcement. */
 void ngx_http_heavybag_ua_spoof_eval(ngx_http_request_t *r,
     ngx_http_heavybag_loc_conf_t *wlcf, ngx_http_heavybag_ctx_t *ctx);
-
-/* Static string-table accessors for the variable getters. */
-ngx_str_t *ngx_http_heavybag_browser_str(ngx_http_heavybag_ua_browser_e b);
-ngx_str_t *ngx_http_heavybag_category_str(ngx_http_heavybag_ua_category_e c);
-ngx_str_t *ngx_http_heavybag_vendor_str(ngx_http_heavybag_ua_vendor_e v);
-
-/* JA4 string -> coarse TLS family via the loaded ja4.list table. */
-ngx_http_heavybag_tls_family_e ngx_http_heavybag_ja4_family(ngx_http_heavybag_loc_conf_t *wlcf,
-    ngx_str_t *ja4);
-
-/* Map a parsed UA browser to the coarse TLS family it SHOULD present. */
-ngx_http_heavybag_tls_family_e ngx_http_heavybag_ua_expected_tls_family(
-    ngx_http_heavybag_ua_browser_e b);
-#endif
 ```
+- `ua_parse` fills browser / OS / category / vendor / version, and is a no-op once
+  `ua_parsed` is set. It classifies the UA first if needed, so the category can take over
+  the threat label.
+- `ua_spoof_eval` sets `is_spoofed`, lazily via `spoof_evaluated`.
+
+Alongside them: string-table accessors for browser, category and vendor; the JA4 → TLS
+family lookup over the loaded `ja4.list`; and the UA browser → expected TLS family map.
+They shipped as `modules/ngx_http_heavybag/src/heavybag_ua_parse.h:ngx_http_heavybag_ua_parse`,
+`modules/ngx_http_heavybag/src/heavybag_ua_parse.h:ngx_http_heavybag_ua_spoof_eval`,
+`modules/ngx_http_heavybag/src/heavybag_ua_parse.h:ngx_http_heavybag_browser_str`,
+`modules/ngx_http_heavybag/src/heavybag_ua_parse.h:ngx_http_heavybag_ja4_family` and
+`modules/ngx_http_heavybag/src/heavybag_ua_parse.h:ngx_http_heavybag_ua_expected_tls_family`.
 
 ### Reference Implementation (existing getter pattern to copy — `$waf_type`, `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_type_variable`)
 ```c
-static ngx_int_t
-ngx_http_heavybag_type_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
-    uintptr_t data)
-{
-    ngx_str_t                *s;
-    ngx_http_heavybag_ctx_t       *ctx;
-    ngx_http_heavybag_loc_conf_t  *wlcf;
-
-    ctx = ngx_http_get_module_ctx(r, ngx_http_heavybag_module);
-    if (ctx == NULL) {
-        ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_heavybag_ctx_t));
-        if (ctx == NULL) { return NGX_ERROR; }
-        ngx_http_set_ctx(r, ctx, ngx_http_heavybag_module);
-    }
-    if (!ctx->classified) {
-        wlcf = ngx_http_get_module_loc_conf(r, ngx_http_heavybag_module);
-        ngx_http_heavybag_ua_classify(r, wlcf, ctx);
-    }
-    s = &heavybag_type_str[ctx->ua];
-    v->len = s->len; v->data = s->data;
-    v->valid = 1; v->no_cacheable = 1; v->not_found = 0;
-    return NGX_OK;
-}
+static ngx_int_t ngx_http_heavybag_type_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 ```
+Get or allocate the request ctx, classify the UA lazily if `ctx->classified` is not set,
+then point `v` at the static string-table entry with `valid=1`, `no_cacheable=1` and
+`not_found=0`. No copy is made.
 
 ### Integer-rendered-as-string pattern (existing `$waf_asn`, `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_asn_variable`)
-```c
-    p = ngx_pnalloc(r->pool, NGX_INT32_LEN);
-    if (p == NULL) { return NGX_ERROR; }
-    v->len  = ngx_sprintf(p, "%uD", ctx->asn) - p;
-    v->data = p;
-    v->valid = 1; v->no_cacheable = 1; v->not_found = 0;
-```
+Allocate `NGX_INT32_LEN` bytes from `r->pool` with `ngx_pnalloc`, render with `ngx_sprintf`
+`%uD`, and set `v->len` / `v->data` with the same three flags as above.
 
 ### not_found pattern (existing `$waf_country` absent case)
 ```c
@@ -325,26 +225,18 @@ ngx_http_heavybag_type_variable(ngx_http_request_t *r, ngx_http_variable_value_t
 ```
 
 ### JA4 read-back pattern (existing `$waf_ja4_hash` getter, `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_ja4_variable`)
-```c
-    ngx_ssl_conn_t *ssl_conn;
-    ngx_str_t      *j;
-    if (r->connection->ssl == NULL) { /* not_found */ }
-    ssl_conn = r->connection->ssl->connection;
-    j = SSL_get_ex_data(ssl_conn, ngx_http_heavybag_ja4_ssl_index);
-    /* j == NULL -> not_found; else j->data / j->len is the 36-char hash */
-```
+On a TLS connection, read `SSL_get_ex_data(ssl_conn, ngx_http_heavybag_ja4_ssl_index)`. NULL
+(or no TLS) means `not_found`; otherwise the `ngx_str_t` holds the 36-char hash. The shipped
+read lives in `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_ja4_fetch`,
+inside `#if (NGX_HTTP_SSL)`.
 > Note: `ngx_http_heavybag_ja4_ssl_index` is `static` in `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_ja4_ssl_index`. The PREACCESS copy into `ctx->ja4` should be done in that file (where the index is visible), then `heavybag_ua_parse.c` reads `ctx->ja4`.
 
 ### UA list loader to mirror for the JA4 loader (`modules/ngx_http_heavybag/src/heavybag_match.c:ngx_http_heavybag_ua_list_compile`)
 Reads the file via `ngx_http_heavybag_read_file`, iterates lines via `ngx_http_heavybag_next_line` (strips `#` comments / blanks / whitespace). For UA lists it compiles a PCRE2 alternation. **The JA4 loader differs**: each line is `"<ja4> <family>"`; parse into a key→value table (see Step 4).
 
 ### Build System Entry (append to `modules/ngx_http_heavybag/config`)
-```sh
-# heavybag_deps (after src/heavybag_ja4.h):
-                 $ngx_addon_dir/src/heavybag_ua_parse.h"
-# heavybag_srcs (after src/heavybag_ja4.c):
-                 $ngx_addon_dir/src/heavybag_ua_parse.c"
-```
+Add `$ngx_addon_dir/src/heavybag_ua_parse.h` to `heavybag_deps` after `src/heavybag_ja4.h`,
+and `$ngx_addon_dir/src/heavybag_ua_parse.c` to `heavybag_srcs` after `src/heavybag_ja4.c`.
 > **Quote/continuation mechanics:** the last entry of each list at plan time (`...heavybag_ja4.h"` in `modules/ngx_http_heavybag/config:heavybag_deps` and `...heavybag_ja4.c"` in `modules/ngx_http_heavybag/config:heavybag_srcs`) terminates with a closing `"`. To append, change that trailing `"` into ` \` (line continuation) and put the closing `"` on the new final line. Pasting the snippet literally without fixing the quote would break the shell variable.
 
 ## Phase 0 — Definition Research Results (curated for A1 + B2)
@@ -514,18 +406,19 @@ None. No new libraries. Only the generated `lists/ja4.list` is committed; the ja
    - **MANDATORY: wrap the read block in `#if (NGX_HTTP_SSL)`.** The index (`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_ja4_ssl_index`) and every existing use (the getter, the ClientHello callback) are inside `#if (NGX_HTTP_SSL)`; an unguarded read breaks the no-SSL build. The `ngx_str_t ja4` ctx field itself stays unguarded (len 0 default = "no TLS").
 
 6. **Spoof evaluation** — `ngx_http_heavybag_ua_spoof_eval()`:
-   ```
-   ja4_signal  = ctx->ja4.len > 0
-                 && fam_ja4 = ja4_family(ctx->ja4) != UNKNOWN
-                 && fam_ua  = expected_tls_family(ctx->ua_browser) != UNKNOWN
-                 && fam_ja4 != fam_ua
-   cidr_signal = UA claims a verified-bot vendor (ctx->ua ∈ {CRAWLER,AI_CRAWLER}
-                 with a configured verified CIDR) && ngx_cidr_match(client_sa, cidr) != OK
-   ctx->is_spoofed = ja4_signal || cidr_signal
-   ```
+   - **`ja4_signal`** is set when all of these hold: the connection has a JA4
+     (`ctx->ja4.len > 0`); its `ja4.list` family is known; the family the parsed UA browser
+     should present is known; and the two differ.
+   - **`cidr_signal`** is set when the UA claims a verified-bot class (`ctx->ua` is CRAWLER or
+     AI_CRAWLER and that class has a configured verified CIDR list) but the client address
+     is outside that list.
+   - `ctx->is_spoofed = ja4_signal || cidr_signal`.
+
+   Shipped as `modules/ngx_http_heavybag/src/heavybag_ua_parse.c:ngx_http_heavybag_ua_spoof_eval`,
+   which combines the two signals in `modules/ngx_http_heavybag/src/heavybag_ua_parse.c:ngx_http_heavybag_spoof_combine`.
    Reuse the exact CIDR check already in the fake-bot path of `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`. **Compute the client addr with the same NULL-fallback the handler used at plan time:** `sa = (ctx->client_sa != NULL) ? ctx->client_sa : r->connection->sockaddr` — do NOT pass `ctx->client_sa` raw to `ngx_cidr_match` (it is set in POST_READ, `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_postread_handler`, but a getter on a `waf off` path can run spoof eval before POST_READ, leaving it NULL → crash). Lazy via `spoof_evaluated`. **Plain HTTP:** `ctx->ja4.len==0` → only `cidr_signal`. **TLS:** both.
 
-7. **Variable getters** — add 5 getters after the existing ones (`~:2211`), copying the `$waf_type` pattern for the four string vars (point `v->data` at the static table or at `ctx->ua_version`), and the `"0"/"1"` static-literal pattern for `is_spoofed`. `browser_version` → `not_found` when len 0.
+7. **Variable getters** — add 5 getters after the existing ones (e.g. after `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_ja4_variable`), copying the `$waf_type` pattern for the four string vars (point `v->data` at the static table or at `ctx->ua_version`), and the `"0"/"1"` static-literal pattern for `is_spoofed`. `browser_version` → `not_found` when len 0.
 
 8. **Register variables** — add 5 `ngx_http_add_variable(cf, &name, NGX_HTTP_VAR_NOCACHEABLE)` calls in `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preconfiguration`, each wiring its getter.
 

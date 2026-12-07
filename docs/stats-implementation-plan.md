@@ -223,19 +223,10 @@ is captured below.**
 | build registration | `modules/ngx_http_heavybag/config` | `modules/ngx_http_heavybag/config:heavybag_srcs`, `modules/ngx_http_heavybag/config:heavybag_deps` |
 
 ### `ngx_http_heavybag_ctx_t` at plan time (to extend) — `modules/ngx_http_heavybag/src/ngx_http_heavybag.h:ngx_http_heavybag_ctx_t`
-```c
-typedef struct {
-    unsigned          spoof_swap:1;   /* replace body with Apache error page */
-    unsigned          spoof_done:1;   /* Apache body already emitted         */
-    unsigned          classified:1;   /* ua field already computed            */
-    ngx_str_t         spoof_body;     /* synthesized Apache error page        */
-
-    struct sockaddr  *client_sa;      /* canonical client addr (POST_READ)    */
-    socklen_t         client_socklen;
-
-    ngx_http_heavybag_ua_e ua;             /* $waf_type outcome (valid iff classified) */
-} ngx_http_heavybag_ctx_t;
-```
+At plan time the ctx was a flat struct with the spoof flags (`spoof_swap`, `spoof_done`),
+a `classified` bit, the synthesized `spoof_body`, the canonical `client_sa` /
+`client_socklen` (set in POST_READ), and the `ua` class (`$waf_type`, valid iff
+`classified`).
 
 **Planned extension** (append fields; keep bitfields packed):
 ```c
@@ -247,99 +238,34 @@ typedef struct {
 
 ### `$waf_type` getter to mirror — `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_type_variable`
 ```c
-static ngx_int_t
-ngx_http_heavybag_type_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
-    uintptr_t data)
-{
-    ngx_str_t                *s;
-    ngx_http_heavybag_ctx_t       *ctx;
-    ngx_http_heavybag_loc_conf_t  *wlcf;
+static ngx_int_t ngx_http_heavybag_type_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
+```
+The pattern to mirror: get or allocate the request ctx, classify the UA lazily if
+`ctx->classified` is not set, and point `v` at the static string table entry for
+`ctx->ua`, with `valid=1`, `no_cacheable=1` and `not_found=0`. No copy is made.
 
-    ctx = ngx_http_get_module_ctx(r, ngx_http_heavybag_module);
-    if (ctx == NULL) {
-        ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_heavybag_ctx_t));
-        if (ctx == NULL) {
-            return NGX_ERROR;
-        }
-        ngx_http_set_ctx(r, ctx, ngx_http_heavybag_module);
-    }
-    if (!ctx->classified) {
-        wlcf = ngx_http_get_module_loc_conf(r, ngx_http_heavybag_module);
-        ngx_http_heavybag_ua_classify(r, wlcf, ctx);
-    }
-    s = &heavybag_type_str[ctx->ua];
-    v->len = s->len;
-    v->data = s->data;
-    v->valid = 1;
-    v->no_cacheable = 1;
-    v->not_found = 0;
-    return NGX_OK;
-}
-```
 Registration — `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preconfiguration`:
-```c
-static ngx_int_t
-ngx_http_heavybag_preconfiguration(ngx_conf_t *cf)
-{
-    ngx_str_t             name = ngx_string("waf_type");
-    ngx_http_variable_t  *var;
-    var = ngx_http_add_variable(cf, &name, NGX_HTTP_VAR_NOCACHEABLE);
-    if (var == NULL) { return NGX_ERROR; }
-    var->get_handler = ngx_http_heavybag_type_variable;
-    return NGX_OK;
-}
-```
+one `ngx_http_add_variable(cf, &name, NGX_HTTP_VAR_NOCACHEABLE)` per variable, then set
+`var->get_handler` to the getter. New variables follow the same two steps.
 
 ### `ngx_http_heavybag_preaccess_handler` (verdict decision points) — `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`
 ```c
-static ngx_int_t
-ngx_http_heavybag_preaccess_handler(ngx_http_request_t *r)
-{
-    ngx_int_t                 rc;
-    ngx_str_t                 reason;
-    struct sockaddr          *sa;
-    ngx_http_heavybag_ctx_t       *ctx;
-    ngx_http_heavybag_loc_conf_t  *wlcf;
-
-    if (r != r->main) { return NGX_DECLINED; }
-    wlcf = ngx_http_get_module_loc_conf(r, ngx_http_heavybag_module);
-    if (!wlcf->enable) { return NGX_DECLINED; }
-
-    ctx = ngx_http_get_module_ctx(r, ngx_http_heavybag_module);
-    if (ctx == NULL) {
-        ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_heavybag_ctx_t));
-        if (ctx == NULL) { return NGX_ERROR; }
-        ngx_http_set_ctx(r, ctx, ngx_http_heavybag_module);
-    }
-
-    sa = (ctx->client_sa != NULL) ? ctx->client_sa : r->connection->sockaddr;
-
-    rc = ngx_http_heavybag_reputation_check(&wlcf->rep, sa, &reason);
-    if (rc != NGX_DECLINED) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
-                      "waf: reputation block (%V)", &reason);
-        return rc;                    /* 403 or 404 */
-    }
-
-    ngx_http_heavybag_ua_classify(r, wlcf, ctx);
-
-    if (wlcf->bot_block
-        && (ctx->ua == HEAVYBAG_UA_SCANNER || ctx->ua == HEAVYBAG_UA_EMPTY)) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
-                      "waf: %V user-agent blocked", &heavybag_type_str[ctx->ua]);
-        return NGX_HTTP_NOT_FOUND;
-    }
-
-    rc = ngx_http_heavybag_scanner_lookup(wlcf, &r->uri);
-    if (rc != NGX_DECLINED) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
-                      "waf: scanner path \"%V\" blocked (%i)", &r->uri, rc);
-        return rc;                    /* 404/403/444 */
-    }
-
-    return NGX_DECLINED;
-}
+static ngx_int_t ngx_http_heavybag_preaccess_handler(ngx_http_request_t *r);
 ```
+The verdict decision points at plan time, in order:
+1. Bail on subrequests (`r != r->main`) and when the loc conf is not enabled.
+2. Ensure the request ctx exists.
+3. Take the client address (`ctx->client_sa`, falling back to the connection peer).
+4. Run `ngx_http_heavybag_reputation_check`. On a non-allow verdict, log
+   `waf: reputation block (%V)` and return its 403 or 404.
+5. Classify the UA. Under `bot_block`, a scanner or empty UA is logged and answered 404.
+6. Run `ngx_http_heavybag_scanner_lookup` on `r->uri`. A hit is logged and answered with
+   its 404/403/444.
+7. Otherwise return `NGX_DECLINED`.
+
+The shipped handler has many more stages (rate, method, fake-bot, spoof, signatures,
+rDNS); read it at the anchor above.
 
 ### `ngx_http_heavybag_reputation_check` (to extend with geo/reason out) — `modules/ngx_http_heavybag/src/heavybag_reputation.c:ngx_http_heavybag_reputation_check`
 Signature at plan time (`modules/ngx_http_heavybag/src/heavybag_rep.h:ngx_http_heavybag_reputation_check`):
@@ -356,18 +282,12 @@ Key internals (both inside `ngx_http_heavybag_reputation_check`): geo lookup int
 NULL where they do not need it). The verdict type and reason enum live in **`heavybag_rep.h`**
 (ngx_core-only), so they must NOT embed `ngx_http_heavybag_geo_result_t` by value (that type
 lives in `heavybag_geo.h`, which the stream TU does not include). Store only the primitive
-geo fields needed:
+geo fields needed. The planned `ngx_http_heavybag_verdict_t` holds `reason` (a
+`HEAVYBAG_REASON_*` token, set on every return), `country[2]` (copied from `res.country`;
+`{0,0}` if none), `flags` (copied from `res.flags`) and a `geo_valid:1` bit. It shipped as
+`modules/ngx_http_heavybag/src/heavybag_rep.h:ngx_http_heavybag_verdict_t`. The planned
+prototype:
 ```c
-/* in heavybag_rep.h, alongside the prototype */
-typedef enum { /* ... */ } ngx_http_heavybag_reason_e;
-
-typedef struct {
-    ngx_http_heavybag_reason_e  reason;        /* HEAVYBAG_REASON_* token, set on every return */
-    u_char                 country[2];    /* copied from res.country; {0,0} if none  */
-    uint16_t               flags;         /* copied from res.flags                    */
-    unsigned               geo_valid:1;   /* a geo lookup actually ran                */
-} ngx_http_heavybag_verdict_t;
-
 ngx_int_t ngx_http_heavybag_reputation_check(ngx_heavybag_rep_conf_t *rep,
     struct sockaddr *sa, ngx_str_t *reason, ngx_http_heavybag_verdict_t *out /* may be NULL */);
 ```
@@ -376,115 +296,59 @@ The human `reason` string remains for log compatibility (or is derived from
 `heavybag_reason_str[out->reason]`).
 
 ### Geo result type + lookup API — `modules/ngx_http_heavybag/src/heavybag_geo.h:ngx_http_heavybag_geo_result_t`
+The result carries `found`, the ISO-2 `country[2]` (or a special code such as
+A1/A2/A3/T1/XD), the `NGX_HTTP_HEAVYBAG_GEO_FLAG_*` `flags`, and the `asn`. The lookup API:
 ```c
-typedef struct {
-    ngx_uint_t   found;          /* 1 if a network matched the address */
-    u_char       country[2];     /* ISO-2, or special A1/A2/A3/T1/XD   */
-    uint16_t     flags;          /* NGX_HTTP_HEAVYBAG_GEO_FLAG_*            */
-    uint32_t     asn;
-} ngx_http_heavybag_geo_result_t;
-
-ngx_http_heavybag_geo_db_t *ngx_http_heavybag_geo_open(ngx_conf_t *cf, ngx_str_t *path);
 void ngx_http_heavybag_geo_lookup(ngx_http_heavybag_geo_db_t *db, struct sockaddr *sa,
     ngx_http_heavybag_geo_result_t *res);
 ```
-Packed uint16 key for the per-country table: `cc16 = (country[0]<<8)|country[1]`.
-Recover printable bytes: `cc[0]=(cc16>>8)&0xFF; cc[1]=cc16&0xFF;`.
+The packed uint16 key for the per-country table is `cc16 = (country[0]<<8)|country[1]`;
+the printable bytes come back as `(cc16>>8)&0xFF` and `cc16&0xFF`.
 
 ### `ngx_stream_heavybag_handler` (L4 verdicts) — `modules/ngx_http_heavybag/src/heavybag_stream.c:ngx_stream_heavybag_handler`
 ```c
-static ngx_int_t
-ngx_stream_heavybag_handler(ngx_stream_session_t *s)
-{
-    ngx_int_t                   rc;
-    ngx_str_t                   reason;
-    ngx_stream_heavybag_srv_conf_t  *sscf;
-    sscf = ngx_stream_get_module_srv_conf(s, ngx_stream_heavybag_module);
-    if (!sscf->enable) { return NGX_DECLINED; }
-    rc = ngx_http_heavybag_reputation_check(&sscf->rep, s->connection->sockaddr, &reason);
-    if (rc != NGX_DECLINED) {
-        ngx_log_error(NGX_LOG_INFO, s->connection->log, 0,
-                      "waf: stream reputation block (%V)", &reason);
-        return NGX_STREAM_FORBIDDEN;
-    }
-    return NGX_DECLINED;
-}
+static ngx_int_t ngx_stream_heavybag_handler(ngx_stream_session_t *s);
 ```
+At plan time: return `NGX_DECLINED` unless the srv conf enables heavybag, run
+`ngx_http_heavybag_reputation_check` on the connection peer, and on any non-allow verdict
+log `waf: stream reputation block (%V)` and return `NGX_STREAM_FORBIDDEN`.
 
 ### Module ctx conf slots (to fill main + srv) — `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_module_ctx`
-```c
-static ngx_http_module_t  ngx_http_heavybag_module_ctx = {
-    ngx_http_heavybag_preconfiguration,     /* preconfiguration */
-    ngx_http_heavybag_postconfiguration,    /* postconfiguration */
-    NULL,                              /* create main configuration */  /* -> add */
-    NULL,                              /* init main configuration   */  /* -> add */
-    NULL,                              /* create server configuration*/ /* -> add */
-    NULL,                              /* merge server configuration */ /* -> add */
-    ngx_http_heavybag_create_loc_conf,      /* create location configuration */
-    ngx_http_heavybag_merge_loc_conf        /* merge location configuration */
-};
-```
+At plan time only the pre/postconfiguration and loc-conf create/merge slots were filled.
+The create/init main conf and create/merge server conf slots were NULL, and the plan fills
+them (shipped as `ngx_http_heavybag_create_main_conf`, `ngx_http_heavybag_init_main_conf`,
+`ngx_http_heavybag_create_srv_conf` and `ngx_http_heavybag_merge_srv_conf` in
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c`).
 
 ### postconfiguration (phase handler registration) — `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_postconfiguration`
 ```c
-static ngx_int_t
-ngx_http_heavybag_postconfiguration(ngx_conf_t *cf)
-{
-    ngx_http_handler_pt        *h;
-    ngx_http_core_main_conf_t  *cmcf;
-    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
-    h = ngx_array_push(&cmcf->phases[NGX_HTTP_POST_READ_PHASE].handlers);
-    if (h == NULL) { return NGX_ERROR; }
-    *h = ngx_http_heavybag_postread_handler;
-    h = ngx_array_push(&cmcf->phases[NGX_HTTP_PREACCESS_PHASE].handlers);
-    if (h == NULL) { return NGX_ERROR; }
-    *h = ngx_http_heavybag_preaccess_handler;
-    if (ngx_http_heavybag_spoof_init(cf) != NGX_OK) { return NGX_ERROR; }
-    return NGX_OK;
-}
+static ngx_int_t ngx_http_heavybag_postconfiguration(ngx_conf_t *cf);
 ```
-(Per-vhost index assignment walks `cmcf->servers` here; shm zone is added via
-`ngx_shared_memory_add` here or in `init_main_conf`.)
+At plan time it pushed the POST_READ handler (`ngx_http_heavybag_postread_handler`) and the
+PREACCESS handler (`ngx_http_heavybag_preaccess_handler`) onto the core phase arrays, then
+ran the spoof-filter init. Per-vhost index assignment walks `cmcf->servers` here. The shm
+zone is added via `ngx_shared_memory_add` here or in `init_main_conf`; it shipped as
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_stat_assign_vhosts`
+and `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_stat_add_zone`.
 
 ### `waf_status` command entry (template) — add to `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_commands`
 Follow the `waf_mail_auth` NOARGS content-handler pattern (its entry in the same table):
-```c
-    { ngx_string("waf_status"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS,
-      ngx_http_heavybag_set_status,        /* sets clcf->handler = ngx_http_heavybag_status_handler */
-      NGX_HTTP_LOC_CONF_OFFSET,
-      0,
-      NULL },
-```
-The `ngx_command_t` layout is `{name, type, set, conf, offset, post}`.
+`waf_status` is valid in `NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS`, with offset 0 and no post
+handler. Its setter installs the status content handler (`clcf->handler`); it shipped as
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_set_status` and
+`modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_status_handler`.
 
 ### Build registration — `modules/ngx_http_heavybag/config:heavybag_srcs`
-```sh
-heavybag_srcs="$ngx_addon_dir/src/ngx_http_heavybag_module.c \
-         $ngx_addon_dir/src/heavybag_match.c \
-         $ngx_addon_dir/src/heavybag_spoof.c \
-         $ngx_addon_dir/src/heavybag_geo.c \
-         $ngx_addon_dir/src/heavybag_reputation.c \
-         $ngx_addon_dir/src/heavybag_authhttp.c \
-         $ngx_addon_dir/src/heavybag_stream.c"
-```
-Append `\\\n         $ngx_addon_dir/src/heavybag_status.c` to `heavybag_srcs`; add
+Append `$ngx_addon_dir/src/heavybag_status.c` to the `heavybag_srcs` here-string (keep the
+line-continuation and closing-quote mechanics), and add
 `$ngx_addon_dir/src/heavybag_status.h` to `heavybag_deps`
 (`modules/ngx_http_heavybag/config:heavybag_deps`).
 
 ### Core stub_status counters (re-export) — nginx core, behind `#if (NGX_STAT_STUB)`
-```c
-#if (NGX_STAT_STUB)
-extern ngx_atomic_t  *ngx_stat_active;
-extern ngx_atomic_t  *ngx_stat_reading;
-extern ngx_atomic_t  *ngx_stat_writing;
-extern ngx_atomic_t  *ngx_stat_waiting;
-extern ngx_atomic_t  *ngx_stat_accepted;
-extern ngx_atomic_t  *ngx_stat_handled;
-extern ngx_atomic_t  *ngx_stat_requests;
-#endif
-```
-(Declared in `src/event/ngx_event.h`; read with `*ngx_stat_active` etc. at render time.)
+nginx core exports `ngx_stat_active`, `_reading`, `_writing`, `_waiting`, `_accepted`,
+`_handled` and `_requests` as `ngx_atomic_t *`. They are declared in
+`src/event/ngx_event.h` only when `NGX_STAT_STUB` is set, and are read by dereferencing
+at render time.
 
 ### Logging pattern (verbatim convention)
 ```c
@@ -554,66 +418,31 @@ lazy geo lookup for `$waf_country` only if geo is configured and not already res
 
 **`ngx_http_heavybag_reason_e`** (new, in `heavybag_rep.h` — the ngx_core-only header, NOT
 `ngx_http_heavybag.h`, so the stream TU which includes only `heavybag_rep.h` can name it):
-```c
-typedef enum {
-    HEAVYBAG_REASON_NONE = 0,      /* allowed (no rule matched) */
-    HEAVYBAG_REASON_ALLOWLIST,     /* allowlist short-circuit   */
-    HEAVYBAG_REASON_BLOCKLIST,     /* static CIDR -> 403        */
-    HEAVYBAG_REASON_GEO,           /* geo country block -> 403  */
-    HEAVYBAG_REASON_GEO_WHITELIST, /* not whitelisted -> 404    */
-    HEAVYBAG_REASON_FLAG,          /* network flag -> 403       */
-    HEAVYBAG_REASON_SCANNER_UA,    /* scanner UA -> 404         */
-    HEAVYBAG_REASON_EMPTY_UA,      /* empty UA -> 404           */
-    HEAVYBAG_REASON_SCANNER_PATH,  /* scanner path -> 404/403/444 */
-    HEAVYBAG_REASON_MAX
-} ngx_http_heavybag_reason_e;
-```
-Parallel `static ngx_str_t heavybag_reason_str[HEAVYBAG_REASON_MAX]` with tokens:
-`none, allowlist, blocklist, geo, geo_whitelist, flag, scanner_ua, empty_ua, scanner_path`.
+The planned values, in order: `NONE` (allowed), `ALLOWLIST`, `BLOCKLIST` (403), `GEO`
+(country, 403), `GEO_WHITELIST` (404), `FLAG` (403), `SCANNER_UA` (404), `EMPTY_UA` (404),
+`SCANNER_PATH` (404/403/444), then `HEAVYBAG_REASON_MAX`. A parallel
+`heavybag_reason_str[HEAVYBAG_REASON_MAX]` holds the tokens. The shipped enum has grown
+beyond this plan (for example `SPOOF` and the allow token `VERIFIED_BOT`); see
+`modules/ngx_http_heavybag/src/heavybag_rep.h:ngx_http_heavybag_reason_e` and
+`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_reason_str`.
 
-**Shm counter struct** (new, in `heavybag_status.h`):
-```c
-#define HEAVYBAG_STAT_CC_SLOTS   512   /* closed-set country table, open-addressed */
-#define HEAVYBAG_FLAG_SLOTS      4     /* anon, satellite, anycast, drop            */
-/* NOTE: Tor has NO libloc flag bit (heavybag_geo.h NGX_HTTP_HEAVYBAG_GEO_FLAG_* defines only 4 bits); Tor blocks
- * surface as a CC "T1" geo-country verdict (HEAVYBAG_REASON_GEO), NOT a flag verdict. The
- * flag breakdown therefore maps only the 4 real bits via an explicit bit->slot table. */
+**Shm counter struct** (new, in `heavybag_status.h`). The planned fields:
+- HTTP verdict counters: requests total, allowed, allowlist hits, blocked per reason, the
+  three scanner-path action buckets (404 / 403 / 444), responses per status, UA class
+  distribution, and a per-flag breakdown;
+- STREAM counters: connections total, allowed, denied per reason;
+- health metadata: `start_time` and `last_reload_time`;
+- a bounded, open-addressed per-country table of `{total, blocked, cc16}` slots (`cc16 == 0`
+  marks an empty slot);
+- then a per-vhost array, sized at init from the server count discovered at
+  postconfiguration and allocated right after the fixed struct.
 
-typedef struct {
-    ngx_atomic_t  total;
-    ngx_atomic_t  blocked;
-    ngx_atomic_t  cc16;       /* packed key; 0 = empty slot                 */
-} ngx_http_heavybag_stat_cc_t;
-
-typedef struct {
-    /* HTTP verdict counters (indexed conceptually by reason + status) */
-    ngx_atomic_t  http_requests_total;
-    ngx_atomic_t  http_allowed;
-    ngx_atomic_t  http_allowlist_hits;
-    ngx_atomic_t  http_blocked[HEAVYBAG_REASON_MAX]; /* per-reason block counts */
-    ngx_atomic_t  http_scanner_path[3];         /* [0]=404 [1]=403 [2]=444 */
-    ngx_atomic_t  http_resp_403;
-    ngx_atomic_t  http_resp_404;
-    ngx_atomic_t  http_resp_444;
-    ngx_atomic_t  http_ua[HEAVYBAG_UA_MAX];          /* UA classification dist  */
-    ngx_atomic_t  flag_blocked[HEAVYBAG_FLAG_SLOTS]; /* per-flag breakdown      */
-
-    /* STREAM verdict counters */
-    ngx_atomic_t  stream_connections_total;
-    ngx_atomic_t  stream_allowed;
-    ngx_atomic_t  stream_denied[HEAVYBAG_REASON_MAX];
-
-    /* health/meta */
-    ngx_atomic_t  start_time;       /* master cycle-init epoch (ngx_time() at zone alloc) */
-    ngx_atomic_t  last_reload_time; /* set on re-attach           */
-
-    /* bounded dimensions */
-    ngx_http_heavybag_stat_cc_t  cc[HEAVYBAG_STAT_CC_SLOTS];
-    /* per-vhost array follows, sized at init: nvhosts * sizeof(per-vhost block) */
-} ngx_http_heavybag_stat_shm_t;
-```
-(Per-vhost block = the HTTP verdict subset; allocated contiguously after the fixed
-struct, sized from the server count discovered at postconfiguration.)
+Tor has NO libloc flag bit: `modules/ngx_http_heavybag/src/heavybag_geo.h` defines only the
+four `NGX_HTTP_HEAVYBAG_GEO_FLAG_*` bits. Tor blocks therefore surface as a CC `T1`
+geo-country verdict, not a flag verdict, and the flag breakdown maps only the four real
+bits. Shipped as `modules/ngx_http_heavybag/src/heavybag_status.h:ngx_http_heavybag_stat_shm_t`,
+`modules/ngx_http_heavybag/src/heavybag_status.h:ngx_http_heavybag_stat_cc_t` and
+`modules/ngx_http_heavybag/src/heavybag_status.h:ngx_http_heavybag_stat_vhost_t`.
 
 **Main conf** (new): `{ ngx_shm_zone_t *stat_zone; ngx_uint_t nvhosts; }`.
 **Srv conf** (new): `{ ngx_uint_t stat_index; }` (config-time assigned).
@@ -675,25 +504,15 @@ location /waf/stat/ { waf_status; allow 127.0.0.1; allow ::1; deny all; }
    &ngx_http_heavybag_module`) so the SAME name+tag re-add from the STREAM module resolves to
    the SAME zone (see STREAM access below). Set `zone->init`.
    **The `init(ngx_shm_zone_t *zone, void *data)` callback** follows the `limit_req`
-   pattern (nginx core `ngx_http_limit_req_init_zone`) exactly — the misconception that
-   `zone->data == NULL` signals fresh-start is WRONG; `zone->data` is always NULL at init:
-   ```c
-   shpool = (ngx_slab_pool_t *) zone->shm.addr;   /* core pre-overlays this */
-   if (data) {                       /* reload, previous cycle's data handed in */
-       zone->data = data;            /* reuse old struct -> counters preserved   */
-       sh = data; sh->last_reload_time = ngx_time();
-       return NGX_OK;
-   }
-   if (zone->shm.exists) {           /* re-attach to existing OS segment         */
-       zone->data = shpool->data;
-       return NGX_OK;
-   }
-   sh = ngx_slab_alloc(shpool, size);/* fresh: one-time alloc from the slab pool */
-   if (sh == NULL) { return NGX_ERROR; }
-   ngx_memzero(sh, size);
-   sh->start_time = ngx_time();
-   shpool->data = sh; zone->data = sh;
-   ```
+   pattern (nginx core `ngx_http_limit_req_init_zone`) exactly. Assuming that
+   `zone->data == NULL` signals a fresh start is WRONG: `zone->data` is always NULL at
+   init. The callback takes three branches:
+   - **Reload:** the `data` argument (the previous cycle's struct) is non-NULL. Reuse it, so
+     counters are preserved, and stamp `last_reload_time`.
+   - **Re-attach:** `zone->shm.exists` is set. Take the struct from the slab pool's `data`.
+   - **Fresh:** allocate once from the slab pool, zero it, and stamp `start_time`.
+
+   Shipped as `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_stat_init_zone`.
    **STREAM zone access:** the STREAM module is a distinct `ngx_stream_module_t` and
    cannot read the HTTP main conf. It obtains the SAME zone by calling
    `ngx_shared_memory_add` with the identical name + `tag = &ngx_http_heavybag_module` from its
