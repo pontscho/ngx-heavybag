@@ -18,7 +18,7 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_authhttp.c
   - modules/ngx_http_heavybag/tests/unit/test-authhttp.c
 verified:
-  commit: e3aa83b
+  commit: 04cbd23
   date: 2026-12-07
 links:
   - qa-findings
@@ -67,7 +67,7 @@ recorded. Current physical line counts, rendered from the tree:
 <!-- BEGIN MEASURED: heavybag-src-line-counts -->
 | translation unit | lines |
 |---|---:|
-| `heavybag_ua_parse.c` | 826 |
+| `heavybag_ua_parse.c` | 839 |
 | `heavybag_match.c` | 978 |
 | `heavybag_geo.c` | 692 |
 | `heavybag_rate.c` | 712 |
@@ -78,7 +78,7 @@ recorded. Current physical line counts, rendered from the tree:
 | `heavybag_status.c` | 1039 |
 | `heavybag_stream.c` | 575 |
 | `heavybag_authhttp.c` | 555 |
-<!-- END MEASURED: 0a4319b5a02e -->
+<!-- END MEASURED: a2d5db5bf25a -->
 
 Risk changes since the recon:
 
@@ -119,7 +119,7 @@ gap. Each of these TUs now has a unit suite that `#include`s the production
 - `heavybag_reputation.c` — `modules/ngx_http_heavybag/tests/unit/test-reputation.c`.
 - `heavybag_status.c` (the cc table, field-wise snapshot and render clamp, not the HTTP handler) — `modules/ngx_http_heavybag/tests/unit/test-stat-cc.c`.
 - `heavybag_ja4.c` — `modules/ngx_http_heavybag/tests/unit/test-ja4.c` and `modules/ngx_http_heavybag/tests/unit/test-ja4-extract.c`.
-- `heavybag_ua_parse.c` — `modules/ngx_http_heavybag/tests/unit/test_heavybag_ua_parse.c`.
+- `heavybag_ua_parse.c` — `modules/ngx_http_heavybag/tests/unit/test_heavybag_ua_parse.c`. Its `ua_webkit` suite nets the OS gate on the bare `AppleWebKit/` arm (`safari` only on an Apple OS, `androidbrowser` on Android, otherwise later arms decide), `modules/ngx_http_heavybag/src/heavybag_ua_parse.c:heavybag_ua_try_browser`.
 - `heavybag_authhttp.c` (only the constant-time secret compare, not the handler) — `modules/ngx_http_heavybag/tests/unit/test-authhttp.c`. Built with `-DHEAVYBAG_AUTHHTTP_UNIT_TEST`, which compiles just `modules/ngx_http_heavybag/src/heavybag_authhttp.c:ngx_http_heavybag_authhttp_secret_eq` behind a small type shim and guards the nginx-coupled remainder out (`modules/ngx_http_heavybag/tests/unit/run-unit-tests.sh`).
 
 Still **no unit suite** (covered only at the integration layer): `heavybag_spoof.c`,

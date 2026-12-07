@@ -10,8 +10,8 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_ja4.c
   - modules/ngx_http_heavybag/lists/ja4.list
 verified:
-  commit: 35d6bb3
-  date: 2026-11-04
+  commit: 04cbd23
+  date: 2026-12-07
 links:
   - overview
   - threat-intel-sources
@@ -552,6 +552,7 @@ None. No new libraries. Only the generated `lists/ja4.list` is committed; the ja
 - **Ambiguous JA4** (multiple families) → normalized to `unknown` at list-generation time.
 - **Chromium UA reduction** → `browser_version` minor/patch frozen `0.0.0`; only major reliable. Documented, not an error.
 - **iPad/visionOS desktop masquerade**, **Brave/Arc** → classified as macOS/Safari resp. Chrome; documented limitation.
+- **Bare `AppleWebKit/` without `Safari/`** → OS-gated (as built). Genuine Safari always sends `Safari/`; the only legitimate `Safari/`-less WebKit UAs are Apple WKWebView in-app browsers and Android webviews. So the bare arm yields `safari` only on an Apple OS (iPhone / iPad / iPod / macOS / watchOS) and `androidbrowser` on Android; on any other OS it is skipped and the remaining arms decide, normally `unknown`. A `Safari/`-carrying UA keeps its verdict on any OS `modules/ngx_http_heavybag/src/heavybag_ua_parse.c:heavybag_ua_try_browser`. This stops a truncated scanner UA such as `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36` from being labelled safari-on-Windows. Such a UA now has no expected TLS family, so it cannot trip the JA4 half of `is_spoofed` `modules/ngx_http_heavybag/src/heavybag_ua_parse.c:ngx_http_heavybag_ua_expected_tls_family`. Unit-netted by the `ua_webkit` suite in `modules/ngx_http_heavybag/tests/unit/test_heavybag_ua_parse.c`.
 - **Version token at end of UA (no trailing space)** → slice to end of string (bounded by `value.data + value.len`).
 - **Control chars / CRLF / quotes in the UA** → the four enum-backed variables are static strings (immune); `ua_version` is charset-restricted to `[0-9A-Za-z._-]` at the source (Step 3), so it cannot carry injection bytes into a log/header sink.
 

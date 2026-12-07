@@ -13,7 +13,7 @@ sources:
   - modules/ngx_http_heavybag/tests/corpus/regression-headers.jsonl
   - reference/geolookup.c
 verified:
-  commit: e3aa83b
+  commit: 04cbd23
   date: 2026-12-07
 links:
   - threat-intel-sources

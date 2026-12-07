@@ -24,13 +24,14 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_stat_cc_bump
   - cmake/Tests.cmake
 verified:
-  commit: e3aa83b
+  commit: 04cbd23
   date: 2026-12-07
 links:
   - qa-findings
   - qa-subunit-inventory
   - overview
   - verified-crawler-geo-exemption
+  - user-agent-plan
 ---
 # QA Test-Matrix Round (Permanent Regression Net)
 
@@ -436,7 +437,7 @@ Ground-truth IPs (oracle-validated at runtime): `185.177.72.1` FR/AS211590/0x000
 
 ## Optional round — JA4<->UA spoof "self-swap" (2026-06-19)
 
-Closes the critic's third un-probed surface. `ngx_http_heavybag_ua_spoof_eval()` (`heavybag_ua_parse.c:717`) raises `is_spoofed` on either of two signals: **ja4_signal** — the observed TLS JA4's family contradicts the UA-claimed family (`fam_ja4 != fam_ua`, both must be != UNKNOWN; `:744`) — or **cidr_signal** — a UA in a verified-bot class whose client IP is outside that class's CIDR (`:756`). The protocol A10 stanza covered exactly one mismatch + one off-control; this round drives the full `{fam_ja4} x {fam_ua}` grid plus the cidr path.
+Closes the critic's third un-probed surface. `ngx_http_heavybag_ua_spoof_eval()` raises `is_spoofed` on either of two signals: **ja4_signal** — the observed TLS JA4's family contradicts the UA-claimed family (`fam_ja4 != fam_ua`, both must be != UNKNOWN; the compare now lives in the pure helper `modules/ngx_http_heavybag/src/heavybag_ua_parse.c:ngx_http_heavybag_spoof_combine`) — or **cidr_signal** — a UA in a verified-bot class whose client IP is outside that class's CIDR (`modules/ngx_http_heavybag/src/heavybag_ua_parse.c:ngx_http_heavybag_ua_spoof_eval`). The line references this paragraph originally carried were dropped: they no longer matched the file. The protocol A10 stanza covered exactly one mismatch + one off-control; this round drives the full `{fam_ja4} x {fam_ua}` grid plus the cidr path.
 
 **"self-swap":** the concern was whether swapping the two inputs (which side claims which family) could misfire. It cannot — `fam_ja4` is always the ja4.list lookup of the observed JA4, `fam_ua` always the UA-parse, two independent code paths with no conditional swap, compared by a symmetric `!=`. This round proves that symmetry empirically: tool-JA4+Chrome-UA **and** chromium-JA4+curl-UA both spoof; tool+curl **and** chromium+Chrome both pass.
 
@@ -557,3 +558,33 @@ current case list, so no counts are typed here.
 Two unrelated comment-only edits landed in `test-match.c` and
 `test-ja4-extract.c`: stale scratch-path references were reworded, with no
 test change.
+
+---
+
+## Extension — OS-gated bare AppleWebKit (2026-12)
+
+Not part of the original campaign. A UA carrying `AppleWebKit/` but no
+`Safari/` used to be labelled `safari` on any OS, so a truncated scanner UA
+(`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36`) came out as
+safari-on-Windows. The bare arm is now OS-gated: `safari` only on an Apple OS
+(iPhone / iPad / iPod / macOS / watchOS), `androidbrowser` on Android, and on
+any other OS the remaining arms decide, normally `unknown`. `Safari/`-carrying
+UAs are unchanged
+(`modules/ngx_http_heavybag/src/heavybag_ua_parse.c:heavybag_ua_try_browser`).
+The rationale sits with the parser design in [[user-agent-plan]].
+
+- **Unit layer** (`heavybag_unit`): a new `ua_webkit` suite in
+  `modules/ngx_http_heavybag/tests/unit/test_heavybag_ua_parse.c`. The tests
+  are the source of truth for the case list, so no count is typed here. It
+  asserts:
+  - the truncated Windows scanner UA and a Linux/X11 bare-WebKit UA are
+    `unknown` with vendor `unknown`, and the Windows one maps to no expected
+    TLS family, so it cannot raise the JA4 spoof signal;
+  - an iPhone WKWebView UA, and the iPad / iPod / watchOS arms, stay `safari`;
+  - an Android bare-WebKit UA is `androidbrowser` with vendor `google`;
+  - falling through does not short-circuit later arms: a non-Apple bare-WebKit
+    UA carrying `curl/` is still `curl` with its version;
+  - the `Safari/` path is unchanged on Windows, and so is the normal Windows
+    Chrome UA.
+- **V18** (Phase 3 table) now names its macOS UA explicitly, since the empty
+  version verdict holds only on an Apple OS.
