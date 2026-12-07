@@ -24,7 +24,7 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_stat_cc_bump
   - cmake/Tests.cmake
 verified:
-  commit: 04cbd23
+  commit: add4abe
   date: 2026-12-07
 links:
   - qa-findings
@@ -548,9 +548,16 @@ current case list, so no counts are typed here.
   - each shared-tenant zone refused, and that match is label-bounded.
 - **Unit layer** (`heavybag_unit`).
   `modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py`
-  (python3 `unittest`, offline `--input` fixtures, never the network) covers
-  the list generator: parsing and validation, breadth limits, `--min`, atomic
-  write, pinned redirects and usage errors. It is wired into
+  (python3 `unittest`, never the network) covers the list generator. Offline
+  `--input` fixtures drive parsing and validation, breadth limits, `--min`,
+  atomic write, pinned redirects and usage errors. The named source presets
+  are driven in-process with `fetch()` replaced by a recorder: the preset
+  table is pinned name by name (class and URL) so a silent URL edit or an
+  extra source fails the suite, the two groups must equal the two classes,
+  the deliberately excluded sources must never be listed, and the selection
+  (Google default, `--bing` alias, repeatable and de-duplicated `--source`,
+  `--url` combined with `--source`), the class-named header and the
+  per-source host pins are all asserted. It is wired into
   `modules/ngx_http_heavybag/tests/unit/run-unit-tests.sh` and skipped when
   python3 is absent. `modules/ngx_http_heavybag/tests/unit/test-stat-cc.c`'s
   distinct-value snapshot case now also covers the five new HTTP counters.

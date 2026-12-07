@@ -17,7 +17,7 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_match.c:ngx_http_heavybag_verified_bot_compile
   - cmake/Versions.cmake
 verified:
-  commit: e3aa83b
+  commit: add4abe
   date: 2026-12-07
 links:
   - threat-model
@@ -167,7 +167,7 @@ Current entries per list (non-blank, non-comment lines):
 | list | entries |
 |---|---:|
 | `ai-crawler.list` | 91 |
-| `crawler.list` | 33 |
+| `crawler.list` | 34 |
 | `bot.list` | 43 |
 | `scanner-ua.list` | 73 |
 | `scanners.list` | 189 |
@@ -177,7 +177,7 @@ Current entries per list (non-blank, non-comment lines):
 | `ja4.list` | 982 |
 | `verified-crawler.list` | 3 |
 | `verified-crawler-local.list` | 2 |
-<!-- END MEASURED: 08bb2d9f22ec -->
+<!-- END MEASURED: 9387322d4881 -->
 
 ### 7.1 Upstream state, researched 2026-11-04
 
@@ -215,11 +215,15 @@ request's client IP against a CIDR list loaded by `waf_verified_bot`
 The module never parses JSON; the list is produced offline from the operators'
 published JSON ranges by
 `modules/ngx_http_heavybag/tools/regen-verified-crawler.py`. The generator
-fetches Google's `common-crawlers.json` by default, adds Bing's `bingbot.json`
-with `--bing`, and takes other operators' files through `--url` plus
-`--allow-host` or offline `--input` files
-(`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:main`). The
-operator procedure is in [[data-file-updates]]. The
+fetches Google's `common-crawlers.json` by default. `--source NAME` selects
+named presets from a reviewed table, each pinned to its own host, and two
+groups select a whole class: `crawler` and `ai_crawler`, one output file per
+class, with the class named in the generated header
+(`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:PRESETS`,
+`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:GROUPS`,
+`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:main`). Other
+operators' files still go through `--url` plus `--allow-host`, or offline
+`--input` files. The operator procedure is in [[data-file-updates]]. The
 `modules/ngx_http_heavybag/lists/verified-crawler.list` header names the
 generator and keeps the note on Google's 2026-03-31 rename from
 `googlebot.json`. The committed list stays a documentation-range test fixture.
@@ -236,6 +240,28 @@ Endpoints confirmed live on 2026-11-04 (researched, not code-verified):
 | Microsoft (Bing) | https://www.bing.com/toolbox/bingbot.json | |
 | DuckDuckGo | https://duckduckgo.com/duckduckbot.json | |
 | Mistral | `mistral.ai/mistralai-user-ips.json` | |
+
+The generator's preset table (2026-12) is the code-verified successor of this
+research table. It covers every endpoint above except Google's
+`user-triggered-fetchers.json`, and adds Google's `special-crawlers.json`,
+OpenAI's `adsbot.json`, DuckDuckGo's `duckassistbot.json`, Seznam, Common
+Crawl's `ccbot.json` and Mistral's index-bot file; `--list-sources` prints the
+current table
+(`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:PRESETS`). Left
+out on purpose, with the reasons in the comment above that table:
+
+- **Google user-triggered fetchers.** Their ranges reverse-resolve into the App
+  Engine tenant zone, so any App Engine tenant can fetch from them with any
+  UA. Being in range does not prove the request is Google's, the same
+  shared-tenant argument that makes the module refuse such zones as rDNS
+  suffixes ([[verified-crawler-geo-exemption]]).
+- **Amazon (Amazonbot).** The addresses are published as bare IPs in an HTML
+  page, not as a machine-readable prefix file.
+- **Meta, Bytespider, xAI.** No range file is published at all.
+
+`Mediapartners-Google` is classified as a crawler UA since 2026-12
+(`modules/ngx_http_heavybag/lists/crawler.list`); its ranges are in
+`special-crawlers.json`, so the `google-special` preset is what verifies it.
 
 **Fake-bot hardening needed no extra work under a narrow whitelist (researched
 2026-11-04, not code-verified).** On the live edge no claimed-bot request
@@ -255,9 +281,9 @@ indexed by. `waf_geo_whitelist_verified_bot` now lifts only the
 `waf_verified_bot` list. As a fallback, it also lifts it for an IP that passes
 forward-confirmed reverse DNS against `waf_verified_bot_rdns` suffixes
 (`modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_preaccess_handler`).
-The generator above was added for that, and covers Google and, optionally,
-Bing; the other endpoints in the table need `--url`/`--allow-host`. The
-rationale lives in [[verified-crawler-geo-exemption]]: CIDR lists are primary,
+The generator above was added for that; its `crawler` and `ai_crawler` groups
+cover the reviewed endpoints, and anything else needs `--url`/`--allow-host`.
+The rationale lives in [[verified-crawler-geo-exemption]]: CIDR lists are primary,
 rDNS is a fallback only, ASN-only exemption is rejected because Google's
 AS15169 also carries Google Cloud tenants, and shared-tenant zones such as
 `googleusercontent.com` are refused as rDNS suffixes. The rotating-UA cloud

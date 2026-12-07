@@ -9,7 +9,7 @@ sources:
   - modules/ngx_http_heavybag/config
   - cmake/Versions.cmake
 verified:
-  commit: 04cbd23
+  commit: add4abe
   date: 2026-12-07
 links:
   - verified-crawler-geo-exemption

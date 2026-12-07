@@ -18,7 +18,7 @@ sources:
   - modules/ngx_http_heavybag/tests/run-reputation-precedence.sh
   - modules/ngx_http_heavybag/tests/run-config-tests.sh
 verified:
-  commit: e3aa83b
+  commit: add4abe
   date: 2026-12-07
 links:
   - threat-model
@@ -100,6 +100,20 @@ section of `README.md`.
    `amazonaws.com`, the Azure, CloudFront, App Engine, Heroku, Linode,
    DigitalOcean and Vultr tenant zones), and any single-label suffix
    `modules/ngx_http_heavybag/src/ngx_http_heavybag_module.c:ngx_http_heavybag_set_verified_bot_rdns`.
+5. **The CIDR lists come from a reviewed preset table, one file per class.**
+   The generator selects sources by name (`--source`), and the groups
+   `crawler` and `ai_crawler` are exactly the two `waf_verified_bot` classes,
+   so each class gets its own file and the class-level matching of item 2
+   never mixes search-engine and AI-crawler ranges. The generated header names
+   the class, and a run that mixes classes warns
+   (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:GROUPS`,
+   `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:main`). A preset
+   is admitted only if the operator publishes a machine-readable prefix file
+   at a stable HTTPS URL on its own domain and the bot's UA can be checked
+   against it. Each preset is fetched, redirects included, only from its own
+   host, so selecting one preset never opens another's host
+   (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:PRESETS`,
+   `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:check_url`).
 
 ## Alternatives rejected
 
@@ -115,6 +129,15 @@ section of `README.md`.
   resolver. The operators' published lists are cheaper and deterministic.
 - **UA-only exemption.** Rejected: the UA is the attacker's word, and the
   live-log evidence shows rotating crawler UAs from the wrong networks.
+- **Google's user-triggered-fetchers ranges as a preset.** Rejected: those
+  ranges reverse-resolve into the App Engine tenant zone, so any App Engine
+  tenant can fetch from them with any UA. Being in range does not prove the
+  request is Google's; it is item 4's shared-tenant problem in CIDR form.
+- **Amazon (Amazonbot) as a preset.** Rejected for now: the addresses are
+  published only as bare IPs inside an HTML page, with no prefix file to
+  validate. Scraping HTML would bypass the fail-closed JSON validation.
+- **Meta, Bytespider and xAI presets.** Not possible: none of them publishes a
+  range file. Their crawlers can only be verified by rDNS, if at all.
 - **Changing `reputation_check()`** so the exemption applies to every head.
   Rejected: the stream and mail heads have no UA, and the shared decision
   function stays identical across heads.
@@ -169,4 +192,14 @@ section of `README.md`.
   tokens, suffix normalization, single-label and shared-tenant refusals
   (label-bounded), and the `waf_rdns_cache` / `resolver` requirements.
 - `modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py`: the
-  list generator's validation and atomic-write behaviour.
+  list generator's validation and atomic-write behaviour, the preset table
+  pinned name by name (class and URL), the groups equal to the classes, the
+  excluded sources never offered, and the per-source host pins.
+
+## Measurement at decision time
+
+On 2026-12-07 a live run of the generator gave 1220 unique prefixes for the
+`crawler` group and 961 for the `ai_crawler` group. These are dated
+measurements of the operators' published files on that day, recorded for
+this decision only; they change whenever an operator republishes, and the
+generator's `--min` shrink guard (default 50) is what protects a live list.

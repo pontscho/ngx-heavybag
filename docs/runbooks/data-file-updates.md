@@ -21,7 +21,7 @@ sources:
   - modules/ngx_http_heavybag/tests/run-config-tests.sh
   - cmake/Tests.cmake
 verified:
-  commit: e3aa83b
+  commit: add4abe
   date: 2026-12-07
 links:
   - overview
@@ -291,14 +291,54 @@ into the one-CIDR-per-line file `waf_verified_bot` loads. Both
 Run it on the server, from cron, and write next to the nginx config, never
 into the repo's `lists/`.
 
-- **Sources.** Google's `common-crawlers.json` by default; `--bing` adds
-  Bing's `bingbot.json`. `--url` replaces the defaults, and a host other than
-  the two default ones must be named with `--allow-host`. `--input <file>`
-  (repeatable) reads pre-downloaded JSON and never touches the network
-  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:main`).
-- **Fail-closed validation.** HTTPS only. Redirects are followed only to an
-  allowed host over HTTPS
-  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:check_url`).
+- **Sources.** With no selector the generator fetches Google's
+  `common-crawlers.json`. `--source NAME` (repeatable) selects named presets
+  from a reviewed table instead, and `--list-sources` prints each preset's
+  name, class and URL without needing `--output`
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:PRESETS`,
+  `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:list_sources`).
+  Two group names select a whole class: `crawler` (Google common and special
+  crawlers, Bing, Applebot, DuckDuckBot, Seznam) and `ai_crawler` (OpenAI,
+  Anthropic, Perplexity, DuckAssistBot, Common Crawl, Mistral)
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:GROUPS`).
+  Names are expanded and de-duplicated in first-seen order; an unknown name is
+  a usage error, exit 2
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:select_presets`).
+  `--bing` is kept as an alias: on its own it means Google plus Bing, next to
+  `--source` it only adds `bing`. `--url` fetches an explicit URL instead of
+  the Google default and may be combined with `--source`. `--input <file>`
+  (repeatable) reads pre-downloaded JSON, never touches the network, and
+  cannot be combined with `--source`, `--url`, `--bing` or `--allow-host`
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:build_args`).
+- **One file per class.** A list loaded as `waf_verified_bot crawler`
+  verifies search-engine UAs, one loaded as `waf_verified_bot ai_crawler`
+  AI-crawler UAs, so run the generator once per group, each into its own
+  file. The generated header names the class of the selected presets in its
+  `waf_verified_bot <class>` load hint; a run that mixes the two classes warns
+  on stderr and keeps the `crawler` hint
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:render`,
+  `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:main`). A cron
+  job therefore runs `--source crawler --output <crawler list>`, then
+  `--source ai_crawler --output <ai list>`, and reloads only if both exited 0.
+- **Not presets, on purpose.** Google's `user-triggered-fetchers` ranges
+  reverse-resolve into the App Engine tenant zone, so any App Engine tenant can
+  fetch from them with any UA and "in range" does not mean "is Google".
+  Amazon publishes Amazonbot's addresses only as bare IPs inside an HTML page,
+  not as a prefix file. Meta, Bytespider and xAI publish no range file at all.
+  The reasoning is recorded in the comment above
+  `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:PRESETS` and in
+  [[verified-crawler-geo-exemption]]. `--url` with `--allow-host` stays the
+  generic way to add any other JSON range file; the reasons above apply to it
+  unchanged.
+- **Fail-closed validation.** HTTPS only. Every fetch is pinned per source: a
+  preset may be fetched from, and redirected to, only its own host, so
+  selecting one preset never opens another preset's host. A `--url` is pinned
+  to the two legacy hosts `developers.google.com` and `www.bing.com`, even when
+  it points at a preset's host. `--allow-host HOST` extends every source's pin.
+  A disallowed URL is refused before any network traffic, and a redirect to
+  another host or to plain HTTP is refused
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:check_url`,
+  `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:PinnedRedirectHandler`).
   Every prefix must parse strictly (no host bits) and match its key's family.
   A prefix broader than `--max-v4-prefix` (default /16) or `--max-v6-prefix`
   (default /32) aborts the run
