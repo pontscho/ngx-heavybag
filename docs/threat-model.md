@@ -13,7 +13,7 @@ sources:
   - modules/ngx_http_heavybag/tests/corpus/regression-headers.jsonl
   - reference/geolookup.c
 verified:
-  commit: 59374fe
+  commit: 093c723
   date: 2026-12-07
 links:
   - threat-intel-sources
@@ -540,4 +540,7 @@ The pass fed the `2026-11 live-log mining (2026-06..11)` sections of
 refresh is catalogued in [[threat-intel-sources]] §7. The later
 `2026-12 upstream sync` sections (CISA KEV and nuclei-templates probe paths in
 `modules/ngx_http_heavybag/lists/scanners.list`, plus the UA lists) are
-upstream-fed, not from this log pass; see [[threat-intel-sources]] §7.4.
+upstream-fed, not from this log pass. A later live-log pass added the
+`2026-12 live-log mining: credential harvester (truncated Chrome UA)` section of
+`modules/ngx_http_heavybag/lists/scanners.list`. Both are catalogued in
+[[threat-intel-sources]] §7.4.

@@ -18,7 +18,7 @@ sources:
   - modules/ngx_http_heavybag/tools/ja4-curated.csv
   - modules/ngx_http_heavybag/tools/regen-verified-crawler.py
 verified:
-  commit: c53d11d
+  commit: 093c723
   date: 2026-12-07
 links:
   - data-file-updates
@@ -137,7 +137,13 @@ the baseline is `/`, `/app.*` and static assets, and generic routes (`/admin`,
 `/api`, `/graphql`, `/login`, `/app.js`, `/app.json`, `/mcp`) are off limits.
 Read the file's header and existing catch-alls (`\.php`, `.ya?ml`,
 `.properties`, `^/wp-`) first; most new CVE paths are already covered by them.
-Anchor every new pattern with `^` or `(^|/)`.
+Anchor every new pattern with `^` or `(^|/)`. Paths mined from live logs follow the same
+rule. A credential or secret pattern needs a dot or a file extension, so that API routes
+such as `/api/v1/smtp/credentials` stay untouched. Leave out generic files a scanner
+merely also probed (`/app.js`, `/metrics`, build manifests); the `2026-12 live-log mining`
+section comment in `modules/ngx_http_heavybag/lists/scanners.list` is the worked example.
+Before committing, replay the candidates against the edge's own served traffic: no 2xx
+request may match.
 
 ## 4. Propose, then edit
 

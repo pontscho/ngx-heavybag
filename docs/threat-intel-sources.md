@@ -19,7 +19,7 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_match.c:ngx_http_heavybag_verified_bot_compile
   - cmake/Versions.cmake
 verified:
-  commit: c53d11d
+  commit: 093c723
   date: 2026-12-07
 links:
   - threat-model
@@ -174,14 +174,14 @@ Current entries per list (non-blank, non-comment lines):
 | `crawler.list` | 58 |
 | `bot.list` | 104 |
 | `scanner-ua.list` | 152 |
-| `scanners.list` | 204 |
+| `scanners.list` | 281 |
 | `args.list` | 7 |
 | `cookie.list` | 3 |
 | `referer.list` | 3 |
 | `ja4.list` | 987 |
 | `verified-crawler.list` | 3 |
 | `verified-crawler-local.list` | 2 |
-<!-- END MEASURED: 1e38c1052d19 -->
+<!-- END MEASURED: e428b71e2fe5 -->
 
 ### 7.1 Upstream state, researched 2026-11-04
 
@@ -343,6 +343,18 @@ entry counts are the measured table under §7.
 `modules/ngx_http_heavybag/lists/bot.list`,
 `modules/ngx_http_heavybag/lists/scanner-ua.list`,
 `modules/ngx_http_heavybag/lists/scanners.list`.)
+
+**A live-log section in the same month.** Besides the upstream sync,
+`scanners.list` gained a `2026-12 live-log mining: credential harvester (truncated
+Chrome UA)` section. It holds paths that a credential-harvesting fleet, identified by a
+truncated Chrome User-Agent, requested and that no existing pattern matched. Only secret,
+credential, config and dump artefacts that a site never serves were taken: AI-tool
+configs and keys, cloud credentials, DB client files and dumps, CI/build secrets, VPN
+configs, VCS directories, framework debug endpoints and logs. Generic paths the fleet also
+probed (`/app.js`, `/metrics`, `/config/*.json`, build manifests) were left out on
+purpose, and the section comment records why
+(`modules/ngx_http_heavybag/lists/scanners.list`). Its entries are counted in the measured
+table under §7.
 
 **OWASP CRS moved its scanner-UA list.** CRS deleted
 `rules/scanners-user-agents.data` in commit f9723321 (2026-11-17); the list
