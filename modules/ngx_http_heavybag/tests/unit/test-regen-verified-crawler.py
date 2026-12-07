@@ -453,6 +453,7 @@ EXPECTED_PRESETS = {
     "commoncrawl":         ("ai_crawler", "https://index.commoncrawl.org/ccbot.json"),
     "mistral-user":        ("ai_crawler", "https://mistral.ai/mistralai-user-ips.json"),
     "mistral-index":       ("ai_crawler", "https://mistral.ai/mistralai-index-ips.json"),
+    "google-agent":        ("ai_crawler", "https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json"),
 }
 
 
@@ -611,6 +612,48 @@ class PresetTest(unittest.TestCase):
         self.assertIn("broader than /16", err)
         with open(self.out, encoding="ascii") as f:
             self.assertEqual(f.read(), "SENTINEL\n")
+
+    # --- google-agent (Google-Agent, user-triggered-agents.json) -----------------
+    def test_google_agent_is_ai_crawler_pinned_to_google_host(self):
+        p = self.mod.PRESETS["google-agent"]
+        self.assertEqual(p.cls, "ai_crawler")
+        self.assertIn("google-agent", self.mod.GROUPS["ai_crawler"])
+        self.assertNotIn("google-agent", self.mod.GROUPS["crawler"])
+        # only the Google-owned agents file; never the tenant-space fetchers set
+        self.assertNotIn("user-triggered-fetchers", p.url)
+        rc, err = self.main("--source", "google-agent")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.calls, [(self.url("google-agent"),
+                                       frozenset({"developers.google.com"}))])
+        with open(self.out, encoding="ascii") as f:
+            self.assertIn("waf_verified_bot ai_crawler", f.read())
+
+    def test_google_agent_uses_the_google_schema_parser(self):
+        # Google-style document, IPv6-heavy like the real file (RFC 3849/5737)
+        self.payload[self.url("google-agent")] = doc([
+            {"ipv6Prefix": "2001:db8:10::/48"},
+            {"ipv6Prefix": "2001:db8:2::/64"},
+            {"ipv4Prefix": "192.0.2.0/24"},
+        ], ctime="2026-12-01T00:00:00.000000")
+        rc, err = self.main("--source", "google-agent")
+        self.assertEqual(rc, 0, err)
+        with open(self.out, encoding="ascii") as f:
+            lines = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+        self.assertEqual(lines, ["192.0.2.0/24", "2001:db8:2::/64", "2001:db8:10::/48"])
+
+    def test_google_agent_bad_prefix_fails_closed(self):
+        with open(self.out, "w", encoding="ascii") as f:
+            f.write("SENTINEL\n")
+        for bad in ({"ipv6Prefix": "2001:db8::1/64"},       # host bits
+                    {"ipv6Prefix": "192.0.2.0/24"},          # family mismatch
+                    {"ipv6Prefix": "2001:d00::/24"}):        # broader than /32
+            with self.subTest(entry=bad):
+                self.payload[self.url("google-agent")] = doc(
+                    [{"ipv6Prefix": "2001:db8:10::/48"}, bad])
+                rc, err = self.main("--source", "google-agent")
+                self.assertEqual(rc, 1, err)
+                with open(self.out, encoding="ascii") as f:
+                    self.assertEqual(f.read(), "SENTINEL\n")
 
     def test_real_fetch_pins_redirect_to_preset_host(self):
         # the real fetch() builds its redirect handler from the per-source pin

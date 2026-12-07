@@ -665,7 +665,8 @@ prints each preset's name, class and URL. Two groups cover a whole class:
 `seznam`) and `ai_crawler` (`openai-gptbot`, `openai-searchbot`,
 `openai-chatgpt-user`, `openai-adsbot`, `anthropic`, `perplexity-bot`,
 `perplexity-user`, `duckassistbot`, `commoncrawl`, `mistral-user`,
-`mistral-index`); an unknown name is a usage error. `--bing` is kept as an alias
+`mistral-index`, `google-agent` — Google-Agent's Google-owned
+`user-triggered-agents.json`); an unknown name is a usage error. `--bing` is kept as an alias
 that adds `bing` (to the Google default). `--url` fetches an explicit URL
 instead of the default and may be combined with `--source` (a host other than
 `developers.google.com` / `www.bing.com` also needs `--allow-host`);

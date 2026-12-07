@@ -24,7 +24,9 @@ by name with --source (repeatable; `--list-sources` prints the table):
   ai_crawler class (group `ai_crawler` -> waf_verified_bot ai_crawler <file>)
     openai-gptbot, openai-searchbot, openai-chatgpt-user, openai-adsbot,
     anthropic, perplexity-bot, perplexity-user, duckassistbot, commoncrawl,
-    mistral-user, mistral-index
+    mistral-user, mistral-index,
+    google-agent         developers.google.com .../ipranges/user-triggered-agents.json
+                         (Google-Agent, user-triggered; Google-owned ranges)
 
   Schema: {"creationTime": "...",
            "prefixes": [{"ipv4Prefix": "a.b.c.d/n"} | {"ipv6Prefix": "x::/n"}, ...]}
@@ -113,14 +115,26 @@ class Preset(collections.namedtuple("Preset", "name cls url")):
 
 # Reviewed sources only (each publishes the {"prefixes": [...]} schema above at
 # a stable URL on the operator's own domain, and the bot's UA is verifiable
-# against it). Deliberately NOT presets:
-#   - Google user-triggered-fetchers.json (+ -google.json): the ranges' rDNS is
+# against it).
+#   - google-agent: Google's crawler docs (crawlers-fetchers/
+#     google-user-triggered-fetchers, "Google-Agent" entry) say Google-Agent --
+#     agents hosted on Google infrastructure acting on a user request -- "uses
+#     IP ranges from user-triggered-agents.json" -- a file of its own, separate
+#     from the App Engine tenant-zone fetchers set below. Its IPv6 ranges are
+#     Google-owned 2001:4860::/32 space; same schema and host
+#     (developers.google.com) as the other Google presets.
+# Deliberately NOT presets:
+#   - Google user-triggered-fetchers.json: the ranges' rDNS is
 #     *.gae.googleusercontent.com, i.e. Google App Engine -- any App Engine
 #     tenant can deploy there and fetch with any UA, so "in range" does not
 #     mean "is Google".
+#   - Google user-triggered-fetchers-google.json: the docs do not say which
+#     products it covers; if it includes Apps Script / App Engine (user-
+#     supplied code), a preset would let any such script pass the ai_crawler
+#     fake-bot check. Pending an operator decision.
 #   - Amazon (Amazonbot): ranges are embedded in an HTML page as bare IPs, no
 #     machine-readable prefix file.
-#   - Meta (meta-externalagent / FacebookBot), Bytespider, xAI: publish no
+#   - Meta (meta-externalagent / FacebookBot / HatchFeed), Bytespider, xAI: publish no
 #     range file at all.
 PRESETS = collections.OrderedDict((p.name, p) for p in (
     # -- crawler class (search engines) --
@@ -144,6 +158,8 @@ PRESETS = collections.OrderedDict((p.name, p) for p in (
     Preset("commoncrawl", "ai_crawler", "https://index.commoncrawl.org/ccbot.json"),
     Preset("mistral-user", "ai_crawler", "https://mistral.ai/mistralai-user-ips.json"),
     Preset("mistral-index", "ai_crawler", "https://mistral.ai/mistralai-index-ips.json"),
+    Preset("google-agent", "ai_crawler",
+           "https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json"),
 ))
 
 # --source group name -> preset names (a group is exactly one class)

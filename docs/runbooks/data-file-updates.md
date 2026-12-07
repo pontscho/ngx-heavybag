@@ -302,7 +302,8 @@ into the repo's `lists/`.
   `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:list_sources`).
   Two group names select a whole class: `crawler` (Google common and special
   crawlers, Bing, Applebot, DuckDuckBot, Seznam) and `ai_crawler` (OpenAI,
-  Anthropic, Perplexity, DuckAssistBot, Common Crawl, Mistral)
+  Anthropic, Perplexity, DuckAssistBot, Common Crawl, Mistral, and
+  `google-agent`: Google-Agent's `user-triggered-agents.json`)
   (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:GROUPS`).
   Names are expanded and de-duplicated in first-seen order; an unknown name is
   a usage error, exit 2
@@ -327,8 +328,13 @@ into the repo's `lists/`.
 - **Not presets, on purpose.** Google's `user-triggered-fetchers` ranges
   reverse-resolve into the App Engine tenant zone, so any App Engine tenant can
   fetch from them with any UA and "in range" does not mean "is Google".
+  `user-triggered-fetchers-google.json` waits for an operator decision: Google
+  does not say which products it covers, and if it includes Apps Script or App
+  Engine (user-supplied code), any such script would pass the `ai_crawler`
+  fake-bot check.
   Amazon publishes Amazonbot's addresses only as bare IPs inside an HTML page,
-  not as a prefix file. Meta, Bytespider and xAI publish no range file at all.
+  not as a prefix file. Meta (including HatchFeed), Bytespider and xAI publish
+  no range file at all.
   The reasoning is recorded in the comment above
   `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:PRESETS` and in
   [[verified-crawler-geo-exemption]]. `--url` with `--allow-host` stays the
