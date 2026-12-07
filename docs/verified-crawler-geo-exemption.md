@@ -18,7 +18,7 @@ sources:
   - modules/ngx_http_heavybag/tests/run-reputation-precedence.sh
   - modules/ngx_http_heavybag/tests/run-config-tests.sh
 verified:
-  commit: add4abe
+  commit: 69ff11f
   date: 2026-12-07
 links:
   - threat-model
@@ -192,7 +192,10 @@ section of `README.md`.
   tokens, suffix normalization, single-label and shared-tenant refusals
   (label-bounded), and the `waf_rdns_cache` / `resolver` requirements.
 - `modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py`: the
-  list generator's validation and atomic-write behaviour, the preset table
+  list generator's validation and atomic-write behaviour, an unchanged prefix
+  set leaving the existing list untouched (bytes and mtime;
+  `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:existing_prefixes`),
+  the preset table
   pinned name by name (class and URL), the groups equal to the classes, the
   excluded sources never offered, and the per-source host pins.
 

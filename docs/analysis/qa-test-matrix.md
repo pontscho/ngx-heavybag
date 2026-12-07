@@ -24,7 +24,7 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_status.c:ngx_http_heavybag_stat_cc_bump
   - cmake/Tests.cmake
 verified:
-  commit: add4abe
+  commit: 69ff11f
   date: 2026-12-07
 links:
   - qa-findings
@@ -550,7 +550,12 @@ current case list, so no counts are typed here.
   `modules/ngx_http_heavybag/tests/unit/test-regen-verified-crawler.py`
   (python3 `unittest`, never the network) covers the list generator. Offline
   `--input` fixtures drive parsing and validation, breadth limits, `--min`,
-  atomic write, pinned redirects and usage errors. The named source presets
+  atomic write, pinned redirects and usage errors. A second run over an
+  unchanged prefix set (also with a different header) must leave `--output`
+  byte- and mtime-identical, a changed set must rewrite it, an unreadable
+  existing file is rewritten, and a refused run never reports `unchanged`
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:existing_prefixes`).
+  The named source presets
   are driven in-process with `fetch()` replaced by a recorder: the preset
   table is pinned name by name (class and URL) so a silent URL edit or an
   extra source fails the suite, the two groups must equal the two classes,

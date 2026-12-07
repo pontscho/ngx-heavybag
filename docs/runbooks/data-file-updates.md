@@ -21,7 +21,7 @@ sources:
   - modules/ngx_http_heavybag/tests/run-config-tests.sh
   - cmake/Tests.cmake
 verified:
-  commit: add4abe
+  commit: 69ff11f
   date: 2026-12-07
 links:
   - overview
@@ -319,7 +319,8 @@ into the repo's `lists/`.
   (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:render`,
   `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:main`). A cron
   job therefore runs `--source crawler --output <crawler list>`, then
-  `--source ai_crawler --output <ai list>`, and reloads only if both exited 0.
+  `--source ai_crawler --output <ai list>`, and reloads only if both exited 0
+  and a list's mtime changed (README cron example).
 - **Not presets, on purpose.** Google's `user-triggered-fetchers` ranges
   reverse-resolve into the App Engine tenant zone, so any App Engine tenant can
   fetch from them with any UA and "in range" does not mean "is Google".
@@ -352,6 +353,14 @@ into the repo's `lists/`.
   is left untouched and the exit status is 1
   (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:write_atomic`).
   Unlike `regen-ja4-list.py`, it can point straight at the live path.
+- **Unchanged list left alone.** After every fail-closed check has passed, if
+  the existing `--output`'s prefix lines equal the new sorted prefix set, the
+  file is not rewritten (same bytes and mtime), the exit status is 0 and stderr
+  says `unchanged`. Header-only differences (generation time, a source's
+  `creationTime`) count as unchanged; an existing file that cannot be read is
+  simply rewritten
+  (`modules/ngx_http_heavybag/tools/regen-verified-crawler.py:existing_prefixes`,
+  `modules/ngx_http_heavybag/tools/regen-verified-crawler.py:main`).
 - **Then** `nginx -t` and `nginx -s reload`, as for every other list. A cron
   wrapper should reload only when the generator exited 0 and the file
   actually changed.

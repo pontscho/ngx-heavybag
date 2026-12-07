@@ -17,7 +17,7 @@ sources:
   - modules/ngx_http_heavybag/src/heavybag_match.c:ngx_http_heavybag_verified_bot_compile
   - cmake/Versions.cmake
 verified:
-  commit: add4abe
+  commit: 69ff11f
   date: 2026-12-07
 links:
   - threat-model
